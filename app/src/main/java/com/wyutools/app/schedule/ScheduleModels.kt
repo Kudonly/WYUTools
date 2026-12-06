@@ -131,6 +131,17 @@ data class ScheduleData(
         courses.filter { it.dayOfWeek == dayOfWeek && week in it.weeks }
             .sortedBy { it.startSection }
 
+    /**
+     * 智能周末：这一周实际需要的列数。周六有课就多出一列，周日有课再多一列；
+     * 列必须连续，所以周日有课而周六没课时按七天算，免得周日前面空出一格。
+     */
+    fun weekendColumnCount(week: Int): Int {
+        val hasSunday = courses.any { it.dayOfWeek == 7 && week in it.weeks }
+        if (hasSunday) return 7
+        val hasSaturday = courses.any { it.dayOfWeek == 6 && week in it.weeks }
+        return if (hasSaturday) 6 else 5
+    }
+
     fun ongoingCourse(
         anchor: WeekAnchor?,
         now: LocalDateTime = LocalDateTime.now(),
@@ -192,7 +203,8 @@ data class ScheduleUiState(
     val loading: Boolean = false,
     val refreshing: Boolean = false,
     val error: String? = null,
-    val showWeekend: Boolean = false,
+    /** 智能周末：默认开启，关闭时固定显示七天。 */
+    val smartWeekend: Boolean = true,
     val selectedWeek: Int = 1,
     val weekAnchor: WeekAnchor? = null,
     val notice: ScheduleNotice? = null,

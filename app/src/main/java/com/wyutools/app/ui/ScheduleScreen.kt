@@ -1,11 +1,11 @@
 package com.wyutools.app.ui
 
-import android.os.Build
-import android.view.HapticFeedbackConstants
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,15 +33,13 @@ import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.CloudOff
-import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -50,19 +48,20 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -77,60 +76,65 @@ import com.wyutools.app.schedule.ScheduleSections
 import com.wyutools.app.schedule.ScheduleUiState
 import com.wyutools.app.schedule.ScheduleViewModel
 import com.wyutools.app.schedule.scheduleWeekdayLabels
-import top.yukonga.miuix.kmp.blur.textureBlur
-import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
-import top.yukonga.miuix.kmp.basic.Icon
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import top.yukonga.miuix.kmp.basic.Switch
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.time.LocalDate
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
+import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
+import top.yukonga.miuix.kmp.basic.DropdownItem
+import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.Slider
+import top.yukonga.miuix.kmp.basic.SliderDefaults
+import top.yukonga.miuix.kmp.basic.Switch
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.blur.textureBlur
+import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 // The bar never expands here, so the date capsule hangs 8dp under it and the
 // grid starts right below the capsule.
 private val ScheduleDateCapsuleTop = 56.dp + 8.dp
 private val ScheduleDateCapsuleHeight = 40.dp
-// A capsule: half the height, so both ends are perfect semicircles.
-private val ScheduleDateCapsuleCorner = 20.dp
 // Distance from the capsule's bottom edge to the first course row.
 private val ScheduleDateCapsuleGap = 10.dp
+// 顶栏渐进模糊的起点与渐入距离：网格向上滑过栏高才开始模糊，再用这一段
+// 距离把模糊量从 0 推到满，避免课程块一到栏下就整块糊掉。
+private val ScheduleTopBlurOnset = 56.dp
+private val ScheduleTopBlurRamp = 36.dp
 // The inset handed to the content already carries the status bar and the
 // collapsed bar (56dp); only the capsule band is left to add.
 private val ScheduleGridTop =
     ScheduleDateCapsuleTop + ScheduleDateCapsuleHeight + ScheduleDateCapsuleGap
 private val ScheduleWeeklyTopSpacer = ScheduleGridTop
-// The slider sits on a live glass strip that samples the page content, with the
-// 返回本周 pill beside it. Only this band plus the nav-bar inset has to stay
-// clear under the grid.
-private val ScheduleWeekBarHeight = 30.dp
-// The bar now sits just above the gesture area: the navigation-bar inset is
-// added on top of this gap.
-private val ScheduleWeekBarGap = 3.dp
-// Narrower than the grid on purpose, so the slider and its pill read as one
-// floating control instead of another row of the timetable. The glass strip
-// spans exactly this width, so this is also what keeps it from reading as a bar.
-private val ScheduleWeekBarSideInset = 40.dp
-// 玻璃条左右铺满滑条，只在上下各收 4dp：竖着薄一点，读作「滑条的底」，
-// 又不会像之前那样两端比滑条短一截。圆角按收窄后的高度取半径。
-private val ScheduleWeekBarGlassInset = 4.dp
+// The bottom edge carries the week slider and the 返回本周 pill on one line.
+// This band plus the nav-bar inset has to stay clear under the grid.
+private val ScheduleBottomControlHeight = 30.dp
+// The control band sits just above the gesture area: the navigation-bar inset
+// is added on top of this gap.
+private val ScheduleBottomControlGap = 3.dp
+// 滑条和「返回本周」胶囊左右各留 56dp，整条明显内收，浮在网格上方。
+private val ScheduleBottomBarInset = 56.dp
+// Breathing room between the slider track and the pill; the track's own thumb
+// inset already eats a few dp at each end.
+private val ScheduleBottomBarPillGap = 12.dp
 // Fixed pill size: 本周 and 返回本周 are different lengths, and a control that
 // resizes under the finger reads as a layout jump.
 private val ScheduleWeekPillWidth = 86.dp
-// Bar band plus breathing room; the navigation-bar inset is added by the tab.
-private val ScheduleBottomSpacer = ScheduleWeekBarHeight + 10.dp
-// The time axis uses a tighter corner than the app's 28dp cards: it sits flush
-// against the grid and a big radius read as a pill.
-private val ScheduleCardCorner = 16.dp
-// The grid runs edge to edge apart from this gutter, and the capsule pads its
-// own content by the same amount so dates stay aligned with the columns.
-private val SchedulePageGutter = 10.dp
+// Control band plus breathing room; the navigation-bar inset is added by the tab.
+private val ScheduleBottomSpacer = ScheduleBottomControlHeight + 10.dp
+// The grid runs edge to edge apart from the right gutter. The time axis is
+// flush to the left edge, so only a hairline inset keeps its digits off the
+// rounded screen corner; the capsule pads itself by the same values.
+private val ScheduleAxisLeftInset = 2.dp
+private val SchedulePageGutter = 8.dp
 private val ScheduleWeekRowHeight = 64.dp
-private val ScheduleAxisWidth = 42.dp
+// 42dp was wide enough for a card wrapper. Without glass the digits only need
+// their own width, and the 10dp reclaimed here goes straight to the columns.
+private val ScheduleAxisWidth = 32.dp
+// Date columns slide between five and seven by animating only the weekend
+// weight, so the weekday cells narrow smoothly instead of snapping.
+private val ScheduleWeekendTween =
+    tween<Float>(durationMillis = (260 / WyuMotionSpeed).toInt(), easing = FastOutSlowInEasing)
 private const val CourseBlurRadius = 26f
 internal const val ScheduleEmptyText = "好好休息吧！( ˘ω˘ )"
 
@@ -168,6 +172,114 @@ private val CourseStripeColors = listOf(
 
 internal fun courseStripe(course: ScheduleCourse): Color =
     CourseStripeColors[abs(course.name.hashCode()) % CourseStripeColors.size]
+
+/**
+ * 时间轴和日期轴不再有玻璃底，文字直接落在壁纸上。取色只看「文字底下那块壁纸」
+ * 的亮度：亮底用近黑，暗底用近白；再配一圈反色柔光描边，壁纸明暗交界处也不会糊。
+ */
+private data class ScheduleCanvasTone(
+    val light: Boolean,
+    val primary: Color,
+    val secondary: Color,
+    val tertiary: Color,
+    val halo: Color,
+    val grid: Color,
+)
+
+private fun scheduleTone(
+    underlay: WyuGlassUnderlay?,
+    darkTheme: Boolean,
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+): ScheduleCanvasTone {
+    val luminance = underlay?.meanLuminance(left, top, right, bottom)
+    val light = luminance?.let { it >= 0.56f } ?: !darkTheme
+    return if (light) {
+        ScheduleCanvasTone(
+            light = true,
+            primary = Color(0xFF0E1015),
+            secondary = Color(0xFF22262D),
+            tertiary = Color(0xFF3D424C),
+            halo = Color.White.copy(alpha = 0.72f),
+            grid = Color.Black.copy(alpha = 0.13f),
+        )
+    } else {
+        ScheduleCanvasTone(
+            light = false,
+            primary = Color(0xFFF8F9FB),
+            secondary = Color(0xFFE4E7ED),
+            tertiary = Color(0xFFC6CBD6),
+            halo = Color.Black.copy(alpha = 0.62f),
+            grid = Color.White.copy(alpha = 0.16f),
+        )
+    }
+}
+
+private fun WyuGlassUnderlay.meanLuminance(
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+): Float? {
+    val source = bitmap
+    if (source.width <= 0 || source.height <= 0) return null
+    return runCatching {
+        val x0 = (source.width * left).toInt().coerceIn(0, source.width - 1)
+        val x1 = (source.width * right).toInt().coerceIn(x0, source.width - 1)
+        val y0 = (source.height * top).toInt().coerceIn(0, source.height - 1)
+        val y1 = (source.height * bottom).toInt().coerceIn(y0, source.height - 1)
+        val stepX = ((x1 - x0) / 6).coerceAtLeast(1)
+        val stepY = ((y1 - y0) / 6).coerceAtLeast(1)
+        var sum = 0f
+        var count = 0
+        var y = y0
+        while (y <= y1) {
+            var x = x0
+            while (x <= x1) {
+                val color = source.getPixel(x, y)
+                val red = (color shr 16 and 0xFF) / 255f
+                val green = (color shr 8 and 0xFF) / 255f
+                val blue = (color and 0xFF) / 255f
+                sum += 0.2126f * red + 0.7152f * green + 0.0722f * blue
+                count++
+                x += stepX
+            }
+            y += stepY
+        }
+        if (count == 0) null else sum / count
+    }.getOrNull()
+}
+
+@Composable
+private fun rememberScheduleAxisTone(): ScheduleCanvasTone {
+    val dark = LocalWyuDarkTheme.current
+    val underlay = LocalWyuGlassUnderlay.current
+    return remember(underlay, dark) {
+        scheduleTone(underlay, dark, left = 0f, top = 0.2f, right = 0.13f, bottom = 0.94f)
+    }
+}
+
+@Composable
+private fun rememberScheduleGridTone(): ScheduleCanvasTone {
+    val dark = LocalWyuDarkTheme.current
+    val underlay = LocalWyuGlassUnderlay.current
+    return remember(underlay, dark) {
+        scheduleTone(underlay, dark, left = 0.03f, top = 0.2f, right = 0.97f, bottom = 0.94f)
+    }
+}
+
+@Composable
+private fun scheduleAccent(tone: ScheduleCanvasTone): Color {
+    val primary = MiuixTheme.colorScheme.primary
+    return remember(primary, tone.light) {
+        if (tone.light) primary else lerp(primary, Color.White, 0.5f)
+    }
+}
+
+private fun scheduleShadow(tone: ScheduleCanvasTone): Shadow =
+    Shadow(color = tone.halo, blurRadius = 2.5f)
 
 internal data class SelectedCourse(
     val course: ScheduleCourse,
@@ -239,6 +351,27 @@ private fun ScheduleContent(
     var selectedCourse by remember { mutableStateOf<SelectedCourse?>(null) }
     var showCourseDetail by remember { mutableStateOf(false) }
     var showWeekendHint by remember { mutableStateOf(vm.shouldShowWeekendHint()) }
+    // 顶栏「更多」的菜单挂在这层的 Box 上：玻璃菜单在父布局内绘制并铺满，
+    // 只有放到铺满整页的 Box 里才不会被 48dp 的按钮槽裁掉。
+    var showActions by remember { mutableStateOf(false) }
+    val actionsAnchor = rememberGlassPopupAnchor()
+    val actionsEntries = remember(ui.refreshing, authLoggedIn) {
+        listOf(
+            wyuMenuGroup(
+                DropdownItem(
+                    text = if (ui.refreshing) "正在刷新…" else "刷新课表",
+                    enabled = !ui.refreshing,
+                    onClick = { if (authLoggedIn) vm.refresh(showNotice = true) else onLogin() },
+                ),
+            ),
+            wyuMenuGroup(
+                DropdownItem(
+                    text = "课表设置",
+                    onClick = { showSettings = true },
+                ),
+            ),
+        )
+    }
     val now = rememberCurrentMinute()
     val today = now.toLocalDate()
     val currentWeek = data.currentWeek(ui.weekAnchor, today)
@@ -264,19 +397,38 @@ private fun ScheduleContent(
 
     WyuNoticeToast(ui.notice?.message) { vm.consumeNotice() }
 
+    // 顶栏渐进模糊只跟课表自己的滚动走：网格还没滑到顶栏时不加模糊，
+    // 第一节课的表头压到栏下才开始渐入。日期带是固定的，所以起点用栏高，
+    // 而不是内容自己的 padding。
+    val blurDensity = LocalDensity.current
+    val topBlurProgress = remember(weeklyScrollState, blurDensity) {
+        derivedStateOf {
+            val onset = with(blurDensity) { ScheduleTopBlurOnset.toPx() }
+            val ramp = with(blurDensity) { ScheduleTopBlurRamp.toPx() }
+            ((weeklyScrollState.value - onset) / ramp).coerceIn(0f, 1f)
+        }
+    }
+
     WyuPageScaffold(
-        // Collapsed bar, no large title and no progressive blur: the timetable
-        // owns the whole screen.
-        progress = { 0f },
-        topBarBlur = false,
+        progress = { topBlurProgress.value },
+        topBarBlur = true,
         overlay = {
             ScheduleOverlay(
                 data = data,
                 ui = ui,
                 today = today,
                 currentWeek = currentWeek,
-                pagerState = pagerState,
                 onSelectWeek = vm::selectWeek,
+            )
+        },
+        // 菜单挂在脚手架最顶层：既压得住顶栏，又能拿到页面录制层做玻璃采样。
+        popupLayer = { backdrop ->
+            WyuTopBarMoreMenu(
+                show = showActions,
+                onDismiss = { showActions = false },
+                anchor = actionsAnchor,
+                backdrop = backdrop,
+                entries = actionsEntries,
             )
         },
         topBar = {
@@ -292,18 +444,9 @@ private fun ScheduleContent(
                     )
                 },
                 actions = {
-                    WyuTopBarIconButton(
-                        icon = Icons.Filled.Refresh,
-                        contentDescription = "刷新课表",
-                        onClick = {
-                            if (authLoggedIn) vm.refresh(showNotice = true) else onLogin()
-                        },
-                        enabled = !ui.refreshing,
-                    )
-                    WyuTopBarIconButton(
-                        icon = Icons.Outlined.Settings,
-                        contentDescription = "课表设置",
-                        onClick = { showSettings = true },
+                    WyuTopBarMoreButton(
+                        popupAnchor = actionsAnchor,
+                        onClick = { showActions = true },
                     )
                 },
             )
@@ -331,7 +474,7 @@ private fun ScheduleContent(
         data = data,
         ui = ui,
         currentWeek = currentWeek,
-        onToggleWeekend = vm::setShowWeekend,
+        onToggleWeekend = vm::setSmartWeekend,
         onCalibrateWeek = vm::calibrateWeek,
         onDismiss = { showSettings = false },
     )
@@ -354,13 +497,13 @@ private fun ScheduleContent(
     )
 }
 
+
 @Composable
 private fun ScheduleOverlay(
     data: ScheduleData,
     ui: ScheduleUiState,
     today: LocalDate,
     currentWeek: Int,
-    pagerState: PagerState,
     onSelectWeek: (Int) -> Unit,
 ) {
     Box(
@@ -384,29 +527,48 @@ private fun ScheduleOverlay(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
-                // 6dp of capsule margin + 4dp inside it put the dates on the
-                // same 10dp gutter the grid uses.
-                .padding(start = 6.dp, end = 6.dp)
+                // The capsule carries the same hairline and right gutter as
+                // the grid, so its dates line up with the columns exactly.
                 .padding(top = rememberWyuStatusBarTopInset() + ScheduleDateCapsuleTop),
         )
-        // The slider owns the bottom edge on a live glass strip, with the way
-        // back to the current week as a pill beside it.
-        ScheduleWeekBar(
-            pagerState = pagerState,
-            selectedWeek = ui.selectedWeek,
-            maxWeek = data.maxWeek,
-            currentWeek = currentWeek,
-            onSelectWeek = onSelectWeek,
+        // 底部是一条原生 Miuix 滑条：值就是周次，拖动即跳周，右侧仍是
+        // 「返回本周」玻璃胶囊，两者共用一条基线。
+        val maxWeek = data.maxWeek.coerceAtLeast(1)
+        val isCurrentWeek = ui.selectedWeek == currentWeek
+        Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .padding(
-                    start = ScheduleWeekBarSideInset,
-                    end = ScheduleWeekBarSideInset,
-                    bottom = ScheduleWeekBarGap,
+                    start = ScheduleBottomBarInset,
+                    end = ScheduleBottomBarInset,
+                    bottom = ScheduleBottomControlGap,
                 )
                 .navigationBarsPadding(),
-        )
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Slider(
+                value = ui.selectedWeek.toFloat(),
+                onValueChange = { onSelectWeek(it.roundToInt()) },
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = ScheduleBottomBarPillGap),
+                valueRange = 1f..maxWeek.toFloat(),
+                // 滑条自己只有 28dp，撑到和胶囊同高，两者中线才对得上。
+                height = ScheduleBottomControlHeight,
+                // 每一周一个档位：steps 是两端之间的档位数，所以是 maxWeek-2。
+                steps = (maxWeek - 2).coerceAtLeast(0),
+                // 触感交回 Miuix 自带的档位反馈。
+                hapticEffect = SliderDefaults.SliderHapticEffect.Step,
+            )
+            WyuGlassPillButton(
+                text = if (isCurrentWeek) "本周" else "返回本周",
+                contentDescription = if (isCurrentWeek) "当前是本周" else "返回本周",
+                enabled = !isCurrentWeek,
+                onClick = { onSelectWeek(currentWeek) },
+                width = ScheduleWeekPillWidth,
+            )
+        }
     }
 }
 
@@ -420,29 +582,61 @@ private fun ScheduleDateCapsule(
 ) {
     val selectedWeek = ui.selectedWeek
     val monday = data.mondayOfWeek(ui.weekAnchor, selectedWeek)
-    val dayCount = if (ui.showWeekend) 7 else 5
-    Card(
-        modifier = modifier.height(ScheduleDateCapsuleHeight),
-        cornerRadius = ScheduleDateCapsuleCorner,
-        insideMargin = PaddingValues(start = 4.dp, end = 4.dp),
-        samplePageContent = true,
-        // 40dp tall: card-sized rim values would swallow the whole band and
-        // leave the top edge unfilled.
-        compactGlass = true,
+    // 智能周末：只放到这一周真正有课的最后一天。周六有课放周六，周日有课才
+    // 放到周日；关闭智能显示时固定七天。
+    val targetDays = if (ui.smartWeekend) data.weekendColumnCount(selectedWeek) else 7
+    // 列宽连续变化，而不是凭空多出一列：周六、周日两列的权重各自从 0 涨到 1，
+    // 工作日随之收窄，日期轴看起来就是被自然压紧。两列分开动画，才能在
+    // 「只加周六」和「加周一到周日」之间平滑过渡。
+    val saturdayWeight by animateFloatAsState(
+        targetValue = if (targetDays >= 6) 1f else 0f,
+        animationSpec = ScheduleWeekendTween,
+        label = "scheduleSaturdayColumn",
+    )
+    val sundayWeight by animateFloatAsState(
+        targetValue = if (targetDays >= 7) 1f else 0f,
+        animationSpec = ScheduleWeekendTween,
+        label = "scheduleSundayColumn",
+    )
+    // 日期轴与时间轴用同一个取色源：两栏是同一根轴线，各自按所在区域亮度取样会
+    // 出现一栏近黑、一栏近白。统一采时间轴那块区域，两轴永远同色。
+    val tone = rememberScheduleAxisTone()
+    val accent = scheduleAccent(tone)
+    Row(
+        modifier = modifier
+            .height(ScheduleDateCapsuleHeight)
+            .clipToBounds()
+            .padding(start = ScheduleAxisLeftInset, end = SchedulePageGutter),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            modifier = Modifier.fillMaxSize(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ScheduleWeekLabel(week = selectedWeek, isCurrentWeek = selectedWeek == currentWeek)
-            for (day in 1..dayCount) {
-                ScheduleWeekdayHeaderCell(
-                    day = day,
-                    date = monday.plusDays((day - 1).toLong()),
-                    today = today,
-                    modifier = Modifier.weight(1f),
-                )
-            }
+        ScheduleWeekLabel(
+            week = selectedWeek,
+            isCurrentWeek = selectedWeek == currentWeek,
+            tone = tone,
+            accent = accent,
+        )
+        for (day in 1..5) {
+            ScheduleWeekdayHeaderCell(
+                day = day,
+                date = monday.plusDays((day - 1).toLong()),
+                today = today,
+                tone = tone,
+                accent = accent,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        for ((day, weekendWeight) in listOf(6 to saturdayWeight, 7 to sundayWeight)) {
+            ScheduleWeekdayHeaderCell(
+                day = day,
+                date = monday.plusDays((day - 1).toLong()),
+                today = today,
+                tone = tone,
+                accent = accent,
+                modifier = Modifier
+                    .weight(weekendWeight.coerceAtLeast(0.0001f))
+                    .clipToBounds()
+                    .graphicsLayer { alpha = weekendWeight },
+            )
         }
     }
 }
@@ -453,21 +647,26 @@ private fun ScheduleDateCapsule(
  * the slider, not this label.
  */
 @Composable
-private fun ScheduleWeekLabel(week: Int, isCurrentWeek: Boolean) {
+private fun ScheduleWeekLabel(
+    week: Int,
+    isCurrentWeek: Boolean,
+    tone: ScheduleCanvasTone,
+    accent: Color,
+) {
     Box(
         modifier = Modifier.width(ScheduleAxisWidth),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = "${week}周",
-            style = TextStyle(fontSize = 12.sp, lineHeight = 15.sp),
+            style = TextStyle(
+                fontSize = 12.sp,
+                lineHeight = 15.sp,
+                shadow = scheduleShadow(tone),
+            ),
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
-            color = if (isCurrentWeek) {
-                MiuixTheme.colorScheme.primary
-            } else {
-                MiuixTheme.colorScheme.onSurface
-            },
+            color = if (isCurrentWeek) accent else tone.primary,
         )
     }
 }
@@ -477,11 +676,11 @@ private fun ScheduleWeekdayHeaderCell(
     day: Int,
     date: LocalDate,
     today: LocalDate,
+    tone: ScheduleCanvasTone,
+    accent: Color,
     modifier: Modifier = Modifier,
 ) {
     val isToday = date == today
-    val primary = MiuixTheme.colorScheme.primary
-    val secondary = MiuixTheme.colorScheme.onSurfaceVariantSummary
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -489,157 +688,25 @@ private fun ScheduleWeekdayHeaderCell(
     ) {
         Text(
             text = scheduleWeekdayLabels[day - 1],
-            style = TextStyle(fontSize = 11.sp, lineHeight = 14.sp),
-            fontWeight = FontWeight.Medium,
-            color = if (isToday) primary else secondary,
+            style = TextStyle(
+                fontSize = 11.sp,
+                lineHeight = 14.sp,
+                shadow = scheduleShadow(tone),
+            ),
+            fontWeight = if (isToday) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            color = if (isToday) accent else tone.secondary,
         )
         Text(
             text = "${date.monthValue}/${date.dayOfMonth}",
-            style = TextStyle(fontSize = 9.sp, lineHeight = 11.sp),
-            color = if (isToday) primary else secondary.copy(alpha = 0.82f),
+            style = TextStyle(
+                fontSize = 9.sp,
+                lineHeight = 11.sp,
+                shadow = scheduleShadow(tone),
+            ),
+            maxLines = 1,
+            color = if (isToday) accent else tone.tertiary,
         )
-    }
-}
-
-/**
- * The slider and the way back to the current week, sitting on the page itself.
- * Both are glass: the slider strip samples the live grid behind it, the pill
- * uses the same material as the top-bar buttons.
- */
-@Composable
-private fun ScheduleWeekBar(
-    pagerState: PagerState,
-    selectedWeek: Int,
-    maxWeek: Int,
-    currentWeek: Int,
-    onSelectWeek: (Int) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val isCurrent = selectedWeek == currentWeek
-    Row(
-        modifier = modifier,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        ScheduleWeekSlider(
-            pagerState = pagerState,
-            selectedWeek = selectedWeek,
-            maxWeek = maxWeek,
-            onSelectWeek = onSelectWeek,
-            // 右端收进一点：玻璃条与「返回本周」胶囊之间留出明确空隙，
-            // 两种玻璃材质贴在一起会读成一条带子。
-            modifier = Modifier.weight(1f).padding(end = 10.dp),
-        )
-        Spacer(Modifier.width(8.dp))
-        WyuGlassPillButton(
-            text = if (isCurrent) "本周" else "返回本周",
-            contentDescription = if (isCurrent) "当前是本周" else "返回本周",
-            enabled = !isCurrent,
-            onClick = { onSelectWeek(currentWeek) },
-            // Same width in both states, so the slider never shifts when the
-            // week changes.
-            width = ScheduleWeekPillWidth,
-        )
-    }
-}
-
-/**
- * The week slider tracks the pager while a page swipe is in flight, so the thumb
- * moves with the finger instead of waiting for the settle animation. It lives in
- * its own composable because that read happens every frame of a drag.
- */
-@Composable
-private fun ScheduleWeekSlider(
-    pagerState: PagerState,
-    selectedWeek: Int,
-    maxWeek: Int,
-    onSelectWeek: (Int) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val view = LocalView.current
-    val lastHapticWeek = remember { mutableIntStateOf(selectedWeek) }
-    LaunchedEffect(selectedWeek) { lastHapticWeek.intValue = selectedWeek }
-    // The track sits on a live glass strip: the grid keeps scrolling underneath,
-    // so the band has to sample the page content instead of the wallpaper.
-    // 玻璃条左右铺满、上下各收一点，滑条铺满并盖在上面。
-    Box(modifier = modifier.height(ScheduleWeekBarHeight)) {
-        WyuGlassCapsule(
-            modifier = Modifier
-                .matchParentSize()
-                .padding(vertical = ScheduleWeekBarGlassInset),
-            cornerRadius = (ScheduleWeekBarHeight - ScheduleWeekBarGlassInset * 2) / 2,
-        ) {}
-        // 自绘滑条：miuix Slider 在拖动时会硬编码叠一层 4.4% 的黑色条形高亮，
-        // 无法通过 colors 关闭，这里用 Canvas 复刻「填充 + 圆形拇指」的视觉。
-        var dragFraction by remember { mutableStateOf<Float?>(null) }
-        var trackWidthPx by remember { mutableStateOf(0) } 
-        val updateFraction: (Float, Boolean) -> Unit = { fraction, haptic ->
-            dragFraction = fraction
-            val week = (fraction * (maxWeek - 1)).roundToInt() + 1
-            if (week != lastHapticWeek.intValue) {
-                lastHapticWeek.intValue = week
-                if (haptic) {
-                    view.performHapticFeedback(
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            HapticFeedbackConstants.SEGMENT_TICK
-                        } else {
-                            HapticFeedbackConstants.CLOCK_TICK
-                        },
-                    )
-                }
-            }
-            onSelectWeek(week)
-        }
-        val liveFraction =
-            ((pagerState.currentPage + pagerState.currentPageOffsetFraction + 1f) - 1f) /
-                (maxWeek - 1).coerceAtLeast(1)
-        val fraction = dragFraction
-            ?: if (pagerState.isScrollInProgress) liveFraction
-            else (selectedWeek - 1f) / (maxWeek - 1).coerceAtLeast(1)
-        val filledColor = MiuixTheme.colorScheme.primary
-        val thumbPaint = MiuixTheme.colorScheme.onPrimary
-        Canvas(
-            modifier = Modifier
-                .fillMaxSize()
-                .onSizeChanged { trackWidthPx = it.width }
-                .pointerInput(maxWeek) {
-                    detectTapGestures { pos ->
-                        if (trackWidthPx > 0) {
-                            updateFraction((pos.x / trackWidthPx).coerceIn(0f, 1f), false)
-                        }
-                    }
-                }
-                .pointerInput(maxWeek) {
-                    detectHorizontalDragGestures(
-                        onDragStart = { pos ->
-                            if (trackWidthPx > 0) {
-                                updateFraction((pos.x / trackWidthPx).coerceIn(0f, 1f), true)
-                            }
-                        },
-                        onDragEnd = { dragFraction = null },
-                        onDragCancel = { dragFraction = null },
-                    ) { change, _ ->
-                        change.consume()
-                        if (trackWidthPx > 0) {
-                            updateFraction((change.position.x / trackWidthPx).coerceIn(0f, 1f), true)
-                        }
-                    }
-                },
-        ) {
-            val barHeight = size.height
-            val centerX = fraction * size.width
-            drawLine(
-                color = filledColor,
-                start = Offset(0f, barHeight / 2f),
-                end = Offset(centerX, barHeight / 2f),
-                strokeWidth = barHeight,
-                cap = StrokeCap.Round,
-            )
-            drawCircle(
-                color = thumbPaint,
-                radius = barHeight / 2f * 0.72f,
-                center = Offset(centerX, barHeight / 2f),
-            )
-        }
     }
 }
 
@@ -663,30 +730,44 @@ private fun WeeklyTab(
     ) {
         Spacer(Modifier.height(topInset + ScheduleWeeklyTopSpacer))
         Row(Modifier.fillMaxWidth()) {
-            Spacer(Modifier.width(SchedulePageGutter))
-            // The axis is outside the pager: it is the one column that must not
-            // move while the weeks slide past it.
-            ScheduleAxisCard(
-                sections = data.sections,
-                totalHeight = totalHeight,
-            )
             HorizontalPager(
                 state = pagerState,
                 modifier = Modifier
                     .weight(1f)
                     .height(totalHeight),
+                // Neighbouring weeks are laid out before they slide in: a week
+                // that grows to seven columns must already be arranged when
+                // the date band starts widening.
+                beyondViewportPageCount = 1,
             ) { page ->
-                ScheduleWeekColumns(
-                    data = data,
-                    week = page + 1,
-                    monday = data.mondayOfWeek(ui.weekAnchor, page + 1),
-                    showWeekend = ui.showWeekend,
-                    today = today,
-                    onCourseClick = onCourseClick,
-                    // The page runs to the screen edge so a swipe is never cut
-                    // off by the page gutter; the columns keep the gutter.
-                    modifier = Modifier.padding(end = SchedulePageGutter),
-                )
+                Row(Modifier.fillMaxWidth()) {
+                    Spacer(Modifier.width(ScheduleAxisLeftInset))
+                    // 时间轴搬进每周页：它和这一页的网格同属一层，横滑时整列
+                    // 跟着页面一起走，而不是原地冻结。
+                    ScheduleTimeAxis(
+                        sections = data.sections,
+                        totalHeight = totalHeight,
+                    )
+                    ScheduleWeekColumns(
+                        data = data,
+                        week = page + 1,
+                        monday = data.mondayOfWeek(ui.weekAnchor, page + 1),
+                        // 智能周末按页计算：只排到这一页真正有课的最后一天；
+                        // 关闭后固定七列。
+                        dayCount = if (ui.smartWeekend) {
+                            data.weekendColumnCount(page + 1)
+                        } else {
+                            7
+                        },
+                        today = today,
+                        onCourseClick = onCourseClick,
+                        // The page runs to the screen edge so a swipe is never
+                        // cut off by the page gutter; the columns keep the gutter.
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = SchedulePageGutter),
+                    )
+                }
             }
         }
         // The week header is drawn over the bottom of the page, so the grid has
@@ -695,36 +776,25 @@ private fun WeeklyTab(
     }
 }
 
-/** The frozen time column: a card, so it carries the same material as every
- *  other card instead of a tint of its own, and it takes the same container
- *  wash as the date capsule above it so the two rails read as one element.
- *
- *  It cannot use `samplePageContent` the way that capsule does: this card sits
- *  inside the very `wyu-content` layer the page backdrop records, so sampling
- *  the page would make the layer contain a copy of itself and the glass would
- *  recurse until the app dies. Sampling the wallpaper instead is the same
- *  material and the same tint, just a static source. */
+/** The time column of one week page. It has no glass any more: the labels sit
+ *  straight on the wallpaper and pick their own contrast from the tone beneath
+ *  them. It lives inside the pager, so it slides with the grid. */
 @Composable
-private fun ScheduleAxisCard(
+private fun ScheduleTimeAxis(
     sections: List<ScheduleSection>,
     totalHeight: androidx.compose.ui.unit.Dp,
 ) {
+    val tone = rememberScheduleAxisTone()
     Box(
         modifier = Modifier
             .width(ScheduleAxisWidth)
-            .height(totalHeight)
-            .padding(horizontal = 1.dp),
+            .height(totalHeight),
     ) {
-        Card(
-            modifier = Modifier.fillMaxSize(),
-            cornerRadius = ScheduleCardCorner,
-            insideMargin = PaddingValues(0.dp),
-        ) {
-            WeekTimeAxis(
-                sections = sections,
-                totalHeight = totalHeight,
-            )
-        }
+        WeekTimeAxis(
+            sections = sections,
+            totalHeight = totalHeight,
+            tone = tone,
+        )
     }
 }
 
@@ -733,19 +803,24 @@ private fun ScheduleWeekColumns(
     data: ScheduleData,
     week: Int,
     monday: LocalDate,
-    showWeekend: Boolean,
+    dayCount: Int,
     today: LocalDate,
     onCourseClick: (ScheduleCourse, LocalDate) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val dayCount = if (showWeekend) 7 else 5
     val sectionCount = data.sections.size.coerceAtLeast(1)
     val totalHeight = ScheduleWeekRowHeight * sectionCount
-    val gridColor = MiuixTheme.colorScheme.outline.copy(alpha = 0.16f)
+    val tone = rememberScheduleGridTone()
+    val gridColor = tone.grid
     // The today marker must not reuse a course-palette colour: a neutral wash
-    // plus a primary outline keeps it distinct from every pastel course block.
-    val todayTint = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.045f)
-    val todayOutline = MiuixTheme.colorScheme.primary.copy(alpha = 0.45f)
+    // plus an accent outline keeps it distinct from every pastel course block.
+    val accent = scheduleAccent(tone)
+    val todayTint = if (tone.light) {
+        Color.Black.copy(alpha = 0.05f)
+    } else {
+        Color.White.copy(alpha = 0.07f)
+    }
+    val todayOutline = accent.copy(alpha = 0.5f)
 
     // No container: the grid is drawn straight on the page and each course
     // block brings its own glass, so the wallpaper keeps showing between the
@@ -874,9 +949,10 @@ private fun WeekDayColumn(
 private fun WeekTimeAxis(
     sections: List<ScheduleSection>,
     totalHeight: androidx.compose.ui.unit.Dp,
+    tone: ScheduleCanvasTone,
 ) {
-    val secondary = MiuixTheme.colorScheme.onSurfaceVariantSummary
-    // No row rules: they would cut across the card's rounded ends.
+    val shadow = scheduleShadow(tone)
+    // No row rules: there is no card edge left to cut across.
     Column(
         modifier = Modifier.fillMaxSize(),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -892,20 +968,35 @@ private fun WeekTimeAxis(
             ) {
                 Text(
                     text = section.number.toString(),
-                    style = TextStyle(fontSize = 10.sp, lineHeight = 11.sp),
+                    style = TextStyle(
+                        fontSize = 10.sp,
+                        lineHeight = 11.sp,
+                        shadow = shadow,
+                    ),
                     fontWeight = FontWeight.Medium,
-                    color = secondary,
+                    maxLines = 1,
+                    color = tone.secondary,
                 )
                 Spacer(Modifier.height(1.dp))
                 Text(
                     text = section.start,
-                    style = TextStyle(fontSize = 8.sp, lineHeight = 9.sp),
-                    color = secondary.copy(alpha = 0.78f),
+                    style = TextStyle(
+                        fontSize = 8.sp,
+                        lineHeight = 9.sp,
+                        shadow = shadow,
+                    ),
+                    maxLines = 1,
+                    color = tone.tertiary,
                 )
                 Text(
                     text = section.end,
-                    style = TextStyle(fontSize = 8.sp, lineHeight = 9.sp),
-                    color = secondary.copy(alpha = 0.78f),
+                    style = TextStyle(
+                        fontSize = 8.sp,
+                        lineHeight = 9.sp,
+                        shadow = shadow,
+                    ),
+                    maxLines = 1,
+                    color = tone.tertiary,
                 )
             }
         }
@@ -1015,7 +1106,7 @@ private fun WeekendHintDialog(show: Boolean, onDismiss: () -> Unit) {
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                text = "右上角设置可以调节周末课表显示，默认不显示周六、周日课程。",
+                text = "智能显示默认开启：周六有课就显示周六，周日也有课才显示到周日；整周都没有周末课时只显示周一到周五。关闭后固定显示七天。",
                 style = MiuixTheme.textStyles.body1,
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
             )
@@ -1181,20 +1272,20 @@ private fun ScheduleSettingsDialog(
         ) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = "显示周六日",
+                    text = "智能显示周六日",
                     style = MiuixTheme.textStyles.headline2,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "关闭时只显示周一到周五",
+                    text = "关闭时始终显示七天；开启后按周判断，只在周末有课时多显示周六、周日",
                     style = MiuixTheme.textStyles.footnote1,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                 )
             }
             Spacer(Modifier.width(16.dp))
             Switch(
-                checked = ui.showWeekend,
+                checked = ui.smartWeekend,
                 onCheckedChange = onToggleWeekend,
             )
         }

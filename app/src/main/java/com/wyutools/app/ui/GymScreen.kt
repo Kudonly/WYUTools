@@ -42,9 +42,7 @@ import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.outlined.School
 import androidx.compose.material.icons.outlined.SportsBasketball
@@ -83,10 +81,12 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
+import top.yukonga.miuix.kmp.basic.DropdownItem
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.ProgressIndicatorDefaults
 import top.yukonga.miuix.kmp.basic.Surface
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
 import top.yukonga.miuix.kmp.theme.LocalContentColor
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.time.LocalDate
@@ -213,6 +213,19 @@ private fun GymContent(
     var bookingTarget by remember { mutableStateOf<Pair<GymVenue, GymSlot>?>(null) }
     var cancelTarget by remember { mutableStateOf<GymRecord?>(null) }
     var showLogout by remember { mutableStateOf(false) }
+    // 顶栏原本是「刷新」「退出」并排两颗玻璃钮，收成一颗「更多」，点开是玻璃菜单。
+    var showActions by remember { mutableStateOf(false) }
+    val actionsAnchor = rememberGlassPopupAnchor()
+    val actionsEntries = remember {
+        listOf(
+            wyuMenuGroup(
+                DropdownItem(text = "刷新", onClick = { vm.refreshAll() }),
+            ),
+            wyuMenuGroup(
+                DropdownItem(text = "退出登录", onClick = { showLogout = true }),
+            ),
+        )
+    }
     val context = LocalContext.current
     val pagerState = rememberPagerState(pageCount = { 2 })
     val scope = rememberCoroutineScope()
@@ -282,17 +295,20 @@ private fun GymContent(
                     )
                 },
                 actions = {
-                    WyuTopBarIconButton(
-                        icon = Icons.Filled.Refresh,
-                        contentDescription = "刷新",
-                        onClick = vm::refreshAll,
-                    )
-                    WyuTopBarIconButton(
-                        icon = Icons.AutoMirrored.Filled.Logout,
-                        contentDescription = "退出",
-                        onClick = { showLogout = true },
+                    WyuTopBarMoreButton(
+                        popupAnchor = actionsAnchor,
+                        onClick = { showActions = true },
                     )
                 },
+            )
+        },
+        popupLayer = { backdrop ->
+            WyuTopBarMoreMenu(
+                show = showActions,
+                onDismiss = { showActions = false },
+                anchor = actionsAnchor,
+                backdrop = backdrop,
+                entries = actionsEntries,
             )
         },
     ) { padding ->

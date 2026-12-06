@@ -95,10 +95,10 @@ class ScheduleViewModel(
         }
     }
 
-    fun setShowWeekend(show: Boolean) {
-        if (_ui.value.showWeekend == show) return
-        prefs.edit().putBoolean(KEY_SHOW_WEEKEND, show).apply()
-        _ui.update { it.copy(showWeekend = show) }
+    fun setSmartWeekend(enabled: Boolean) {
+        if (_ui.value.smartWeekend == enabled) return
+        prefs.edit().putBoolean(KEY_SHOW_WEEKEND, enabled).apply()
+        _ui.update { it.copy(smartWeekend = enabled) }
     }
 
     fun shouldShowWeekendHint(): Boolean =
@@ -203,14 +203,14 @@ class ScheduleViewModel(
     private fun restoreCache() {
         val data = ScheduleCacheCodec.decode(prefs.getString(KEY_CACHE, null))
         val anchor = data?.let { readAnchor(it.termCode) }
-        val showWeekend = prefs.getBoolean(KEY_SHOW_WEEKEND, false)
+        val smartWeekend = prefs.getBoolean(KEY_SHOW_WEEKEND, true)
         if (data == null) {
-            _ui.value = ScheduleUiState(showWeekend = showWeekend)
+            _ui.value = ScheduleUiState(smartWeekend = smartWeekend)
             return
         }
         _ui.value = ScheduleUiState(
             data = data,
-            showWeekend = showWeekend,
+            smartWeekend = smartWeekend,
             selectedWeek = data.currentWeek(anchor).coerceIn(1, data.maxWeek),
             weekAnchor = anchor,
         )

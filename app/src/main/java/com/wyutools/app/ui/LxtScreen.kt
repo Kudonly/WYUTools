@@ -25,10 +25,8 @@ import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.WaterDrop
@@ -57,10 +55,12 @@ import com.wyutools.app.lxt.ValveUsing
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.Checkbox
+import top.yukonga.miuix.kmp.basic.DropdownItem
 import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.ProgressIndicatorDefaults
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.util.Locale
 
@@ -79,6 +79,28 @@ fun LxtScreen(
     val collapseFraction = rememberWyuCollapseFraction(scrollState)
     var showLogoutDialog by remember { mutableStateOf(false) }
     var showValveDialog by remember { mutableStateOf(false) }
+    // 顶栏原本是「刷新」「退出」并排两颗玻璃钮，收成一颗「更多」，点开是玻璃菜单。
+    var showActions by remember { mutableStateOf(false) }
+    val actionsAnchor = rememberGlassPopupAnchor()
+    val actionsEnabled = !ui.balanceBusy && !ui.valveChecking && !ui.valveBusy
+    val actionsEntries = remember(ui.token, actionsEnabled) {
+        if (ui.token == null) {
+            emptyList()
+        } else {
+            listOf(
+                wyuMenuGroup(
+                    DropdownItem(
+                        text = if (actionsEnabled) "刷新" else "正在刷新…",
+                        enabled = actionsEnabled,
+                        onClick = { vm.refreshAll() },
+                    ),
+                ),
+                wyuMenuGroup(
+                    (DropdownItem(text = "退出登录", onClick = { showLogoutDialog = true })),
+                ),
+            )
+        }
+    }
 
     LaunchedEffect(Unit) { vm.onLxtEntered() }
     WyuNoticeToast(ui.message) { vm.consumeMessage() }
@@ -100,20 +122,21 @@ fun LxtScreen(
                 },
                 actions = {
                     if (ui.token != null) {
-                        WyuTopBarIconButton(
-                            icon = Icons.Filled.Refresh,
-                            contentDescription = "刷新",
-                            onClick = vm::refreshAll,
-                            enabled = !ui.balanceBusy && !ui.valveChecking && !ui.valveBusy,
-                        )
-                        // 退出账号从卡片挪到顶栏，跟刷新并排两颗玻璃按钮。
-                        WyuTopBarIconButton(
-                            icon = Icons.AutoMirrored.Filled.ExitToApp,
-                            contentDescription = "退出登录",
-                            onClick = { showLogoutDialog = true },
+                        WyuTopBarMoreButton(
+                            popupAnchor = actionsAnchor,
+                            onClick = { showActions = true },
                         )
                     }
                 },
+            )
+        },
+        popupLayer = { backdrop ->
+            WyuTopBarMoreMenu(
+                show = showActions,
+                onDismiss = { showActions = false },
+                anchor = actionsAnchor,
+                backdrop = backdrop,
+                entries = actionsEntries,
             )
         },
     ) { padding ->

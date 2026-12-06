@@ -262,6 +262,13 @@ internal val MorphBlurSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 private const val MorphOpenStiffness = 250f
 private const val MorphCloseStiffness = 220f
 
+/**
+ * 全局速率换算成弹簧刚度。弹簧的固有频率是 √stiffness，想缩短到 1/speed 的
+ * 时长就得把刚度乘 speed²；只乘一次会让曲线变硬而不是整体变快。
+ */
+private fun speedUpStiffness(base: Float): Float =
+    base * WyuMotionSpeed * WyuMotionSpeed
+
 private fun morphSpring(stiffness: Float, damping: Float = 1f) = spring<Float>(
     dampingRatio = damping,
     stiffness = stiffness,
@@ -270,8 +277,8 @@ private fun morphSpring(stiffness: Float, damping: Float = 1f) = spring<Float>(
 
 /** The only two specs in the app: every icon, card and window shares them, so
  *  nothing can drift into its own curve. */
-private val MorphOpenSpring = morphSpring(MorphOpenStiffness)
-private val MorphCloseSpring = morphSpring(MorphCloseStiffness)
+private val MorphOpenSpring = morphSpring(speedUpStiffness(MorphOpenStiffness))
+private val MorphCloseSpring = morphSpring(speedUpStiffness(MorphCloseStiffness))
 
 /**
  * The backdrop closes on its own, softer spring.
@@ -290,10 +297,10 @@ private val MorphCloseSpring = morphSpring(MorphCloseStiffness)
  * overshoot into a legible pop). The window and the wallpaper stay critically
  * damped — a shape that stops where it is aimed.
  */
-private const val MorphBackdropExitStiffness = 125f
+private const val MorphBackdropExitStiffness = 280f
 private const val MorphBackdropExitDamping = 0.55f
 private val MorphBackdropExitSpring = morphSpring(
-    stiffness = MorphBackdropExitStiffness,
+    stiffness = speedUpStiffness(MorphBackdropExitStiffness),
     damping = MorphBackdropExitDamping,
 )
 
@@ -312,8 +319,8 @@ private val MorphBackdropExitSpring = morphSpring(
  * seen moving. The elasticity of the close lives one layer up, on the icons
  * ([exitIconSettle]), where it can bounce without revealing anything.
  */
-private const val MorphWallpaperExitStiffness = 76f
-private val MorphWallpaperExitSpring = morphSpring(MorphWallpaperExitStiffness)
+private const val MorphWallpaperExitStiffness = 180f
+private val MorphWallpaperExitSpring = morphSpring(speedUpStiffness(MorphWallpaperExitStiffness))
 
 /**
  * The close's rebound, and the only place it is allowed: the icons.
@@ -374,7 +381,7 @@ private fun exitWindowSettle(fraction: Float): Float {
     if (t <= 0f) return 1f
     val envelope = smoothstep(0f, 0.12f, t) * (1f - smoothstep(0.84f, 1f, t))
     return 1f - MorphWindowLandRebound * sin(2f * PI.toFloat() * t) *
-        exp(-1.8f * t) * envelope
+        exp(-3.2f * t) * envelope
 }
 
 /** [hole] scaled about its centre by the landing rebound at [fraction]. */
@@ -407,7 +414,7 @@ private fun landedWindow(hole: MorphHole, fraction: Float): MorphHole {
  * then crawl. Keeping it proportional is what makes the whole close read as the
  * same gesture, just played slower.
  */
-private const val MorphExitVelocity = 2.5f
+private const val MorphExitVelocity = 2.5f * WyuMotionSpeed
 
 /**
  * How long a return takes to stand down when a home tab switch begins under it.
@@ -415,7 +422,7 @@ private const val MorphExitVelocity = 2.5f
  * is gone while the pager is still travelling — nothing of the leaving page may
  * be left over the page that is arriving.
  */
-private const val YieldFadeMillis = 140
+private const val YieldFadeMillis = 110
 
 /**
  * How long a landed window takes to dissolve into the live home.
@@ -430,10 +437,12 @@ private const val YieldFadeMillis = 140
  * overlay is pixel-for-pixel the live home apart from that shadow. Handing the
  * slot back and crossfading the still-identical overlay out lets the shadow
  * ease in (and any last sub-pixel difference settle) instead of cutting.
- * Long on purpose: the shadow is the only thing moving, so a slow dissolve
- * reads softer than a quick one.
+ *
+ * Deliberately short: the overlay only carries the shadow, and lingering after
+ * the window has landed reads as a frozen copy of the page — the whole motion
+ * keeps its own pace, this ghost layer is what gets out of the way first.
  */
-private const val MorphHandOffFadeMillis = 300
+private const val MorphHandOffFadeMillis = 60
 
 /**
  * The one way a window opens.
@@ -780,13 +789,13 @@ private object MorphBackdropState {
         val wallpaperSpec: SpringSpec<Float>
         val defocusSpec: SpringSpec<Float>
         if (command == Command.OPEN) {
-            travelSpec = morphSpring(MorphBackdropOpenStiffness)
-            wallpaperSpec = morphSpring(MorphWallpaperOpenStiffness)
-            defocusSpec = morphSpring(MorphDefocusStiffness)
+            travelSpec = morphSpring(speedUpStiffness(MorphBackdropOpenStiffness))
+            wallpaperSpec = morphSpring(speedUpStiffness(MorphWallpaperOpenStiffness))
+            defocusSpec = morphSpring(speedUpStiffness(MorphDefocusStiffness))
         } else {
             travelSpec = MorphBackdropExitSpring
             wallpaperSpec = MorphWallpaperExitSpring
-            defocusSpec = morphSpring(MorphDefocusStiffness)
+            defocusSpec = morphSpring(speedUpStiffness(MorphDefocusStiffness))
         }
         val target = command.target
         coroutineScope {
@@ -842,7 +851,7 @@ fun MorphBackdropDriver() {
     }
 }
 
-private const val MorphRetargetMaxSpeed = 3f
+private const val MorphRetargetMaxSpeed = 3f * WyuMotionSpeed
 
 /** Upper bound on [MorphBackdropState.awaitAtRest]. The wallpaper needs about
  *  a second on its own; the margin covers a slow frame clock, and a new window

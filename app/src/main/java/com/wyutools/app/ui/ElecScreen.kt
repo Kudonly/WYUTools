@@ -41,9 +41,8 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.UnfoldMore
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Warning
@@ -107,12 +106,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.CardDefaults
+import top.yukonga.miuix.kmp.basic.DropdownItem
 import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
 import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.ProgressIndicatorDefaults
 import top.yukonga.miuix.kmp.basic.Surface
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
 import top.yukonga.miuix.kmp.theme.LocalContentColor
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.time.LocalDate
@@ -187,6 +188,35 @@ fun ElecScreen(vm: ElecViewModel, onBack: () -> Unit) {
     // 充值记录的范围菜单是页面内容之上的弹出层，展开状态留在这里，
     // 方便页面在需要时对菜单做出反应。
     var periodMenuOpen by remember { mutableStateOf(false) }
+    // 顶栏原本是「修改宿舍」「刷新」并排两颗玻璃钮，收成一颗「更多」，点开是玻璃菜单。
+    var showActions by remember { mutableStateOf(false) }
+    val actionsAnchor = rememberGlassPopupAnchor()
+    val refreshEnabled = !ui.loading
+    val actionsEntries = remember(hasDorm, ui.result, refreshEnabled) {
+        buildList {
+            if (ui.result != null) {
+                add(
+                    wyuMenuGroup(
+                        DropdownItem(
+                            text = if (refreshEnabled) "刷新" else "正在刷新…",
+                            enabled = refreshEnabled,
+                            onClick = { vm.query() },
+                        ),
+                    ),
+                )
+            }
+            if (hasDorm) {
+                add(
+                    wyuMenuGroup(
+                        DropdownItem(
+                            text = "修改宿舍",
+                            onClick = { dormEditorOpen = true },
+                        ),
+                    ),
+                )
+            }
+        }
+    }
 
     LaunchedEffect(morphSettled) {
         if (morphSettled) vm.onEntered()
@@ -207,22 +237,22 @@ fun ElecScreen(vm: ElecViewModel, onBack: () -> Unit) {
                     )
                 },
                 actions = {
-                    if (hasDorm) {
-                        WyuTopBarIconButton(
-                            icon = Icons.Filled.Edit,
-                            contentDescription = "修改宿舍",
-                            onClick = { dormEditorOpen = true },
-                        )
-                    }
-                    if (ui.result != null) {
-                        WyuTopBarIconButton(
-                            icon = Icons.Filled.Refresh,
-                            contentDescription = "刷新",
-                            onClick = vm::query,
-                            enabled = !ui.loading,
+                    if (actionsEntries.isNotEmpty()) {
+                        WyuTopBarMoreButton(
+                            popupAnchor = actionsAnchor,
+                            onClick = { showActions = true },
                         )
                     }
                 },
+            )
+        },
+        popupLayer = { backdrop ->
+            WyuTopBarMoreMenu(
+                show = showActions,
+                onDismiss = { showActions = false },
+                anchor = actionsAnchor,
+                backdrop = backdrop,
+                entries = actionsEntries,
             )
         },
     ) { padding ->

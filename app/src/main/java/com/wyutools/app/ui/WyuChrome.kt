@@ -6,6 +6,7 @@ import android.view.HapticFeedbackConstants
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -142,6 +143,8 @@ import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.progressiveTextureBlur
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.blur.textureBlur
+import top.yukonga.miuix.kmp.glass.GlassPopupAnchor
+import top.yukonga.miuix.kmp.glass.glassPopupAnchor
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -180,6 +183,13 @@ internal val WyuLargeTitleLineHeight = 44.sp
 internal val WyuEmphasisWeight = FontWeight.Black
 
 internal val LocalWyuPageBackdrop = staticCompositionLocalOf<Backdrop?> { null }
+
+/**
+ * 顶栏那一条渐进模糊的录制结果。顶栏按钮的玻璃改采它，而不是采清晰的页面层：
+ * 否则按钮会在一块模糊的条子里露出一块锐利的内容，像贴了张透片。
+ * 只在 [WyuPageScaffold] 的顶栏子组合里提供，值可能为 null（不支持模糊）。
+ */
+internal val LocalWyuTopBarBackdrop = staticCompositionLocalOf<Backdrop?> { null }
 
 /** Wallpaper-only backdrop, so cards and buttons frost the photo without sampling themselves. */
 internal val LocalWyuGlassBackdrop = staticCompositionLocalOf<Backdrop?> { null }
@@ -394,6 +404,8 @@ fun WyuPageScaffold(
     topBarBlur: Boolean = true,
     backgroundBrush: Brush? = null,
     overlay: @Composable (LayerBackdrop?) -> Unit = {},
+    /** 最顶层（压住顶栏）的浮层，给需要玻璃采样的弹出菜单用；参数是页面录制层。 */
+    popupLayer: @Composable (Backdrop?) -> Unit = {},
     topBar: @Composable () -> Unit,
     content: @Composable (PaddingValues) -> Unit,
 ) {
@@ -610,6 +622,16 @@ fun WyuPageScaffold(
     val publishedPageBackdrop = remember(backdrop, pageLayerReady) {
         backdrop?.let(::WyuDelegatingBackdrop)
     }
+    // 顶栏那一条渐进模糊的录制层。顶栏按钮的玻璃采它，才是「采到渐进模糊」；
+    // 遮罩本身仍然按滚动进度控制透明度，录制始终是满强度的模糊。
+    val topBarBlurLayer = if (blurSupported && topBarBlur && backdrop != null) {
+        rememberLayerBackdrop()
+    } else {
+        null
+    }
+    val publishedTopBarBackdrop = remember(topBarBlurLayer, pageLayerReady) {
+        topBarBlurLayer?.let(::WyuDelegatingBackdrop)
+    }
     val currentProgress = rememberUpdatedState(progress)
     val scope = rememberCoroutineScope()
     val stretchRangePx = with(density) { configuration.screenHeightDp.dp.toPx() }
@@ -672,7 +694,11 @@ fun WyuPageScaffold(
         ) {
             SubcomposeLayout(Modifier.fillMaxSize()) { constraints ->
                 val topPlaceables = subcompose("wyu-top-bar") {
-                    Box(Modifier.fillMaxWidth()) { topBar() }
+                    CompositionLocalProvider(
+                        LocalWyuTopBarBackdrop provides publishedTopBarBackdrop,
+                    ) {
+                        Box(Modifier.fillMaxWidth()) { topBar() }
+                    }
                 }.map { it.measure(constraints.copy(minHeight = 0)) }
                 val topHeight = (topPlaceables.maxOfOrNull { it.height } ?: 0)
                     .coerceIn(0, constraints.maxHeight)
@@ -726,6 +752,7 @@ fun WyuPageScaffold(
                         },
                         baseAlpha = maskBaseAlpha,
                         blur = topBarBlur,
+                        recorder = topBarBlurLayer,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }.map { it.measure(Constraints.fixed(constraints.maxWidth, maskHeight)) }
@@ -734,11 +761,22 @@ fun WyuPageScaffold(
                     Box(Modifier.fillMaxSize()) { overlay(backdrop) }
                 }.map { it.measure(constraints) }
 
+                val popupPlaceables = subcompose("wyu-popup-layer") {
+                    // 弹出菜单里那份「按钮拷贝」要和顶栏里的真按钮同一种玻璃，
+                    // 所以把顶栏那条渐进模糊层也带进来，而不是让它退回页面层。
+                    CompositionLocalProvider(
+                        LocalWyuTopBarBackdrop provides publishedTopBarBackdrop,
+                    ) {
+                        Box(Modifier.fillMaxSize()) { popupLayer(publishedPageBackdrop) }
+                    }
+                }.map { it.measure(constraints) }
+
                 layout(constraints.maxWidth, constraints.maxHeight) {
                     contentPlaceables.forEach { it.placeRelative(0, 0) }
                     maskPlaceables.forEach { it.placeRelative(0, 0) }
                     overlayPlaceables.forEach { it.placeRelative(0, 0) }
                     topPlaceables.forEach { it.placeRelative(0, 0) }
+                    popupPlaceables.forEach { it.placeRelative(0, 0) }
                 }
             }
         }
@@ -761,6 +799,8 @@ private fun WyuTopBarMaterial(
     progress: () -> Float,
     baseAlpha: Float,
     blur: Boolean = true,
+    /** 把这一条模糊录进顶栏按钮采样的那层；为 null 时只画不录。 */
+    recorder: LayerBackdrop? = null,
     modifier: Modifier = Modifier,
 ) {
     val blurModifier = if (backdrop != null && blur) {
@@ -773,12 +813,17 @@ private fun WyuTopBarMaterial(
     } else {
         Modifier
     }
+    val recorded = if (recorder != null) Modifier.layerBackdrop(recorder) else Modifier
     Box(
         modifier = modifier
             .graphicsLayer {
                 val scrollAlpha = progress().coerceIn(0f, 1f)
-                alpha = (baseAlpha + (1f - baseAlpha) * scrollAlpha).coerceIn(0f, 1f)
+                val target = (baseAlpha + (1f - baseAlpha) * scrollAlpha)
+                // 录制层需要每帧都画一遍，否则顶栏按钮会采到上一帧甚至空的内容；
+                // 完全透明时 Compose 会跳过子节点，所以留一个看不见的下限。
+                alpha = if (recorder != null) target.coerceAtLeast(0.002f) else target
             }
+            .then(recorded)
             .then(blurModifier),
     )
 }
@@ -1122,16 +1167,19 @@ internal fun WyuChromeGlassSurface(
     modifier: Modifier = Modifier,
     shape: Shape = CircleShape,
     cornerRadius: Dp = 0.dp,
+    elevation: Dp = 3.dp,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val glass = rememberWyuControlGlass(
-        backdrop = LocalWyuPageBackdrop.current,
+        // 顶栏里的按钮优先采渐进模糊那一层，见 LocalWyuTopBarBackdrop。
+        backdrop = LocalWyuTopBarBackdrop.current ?: LocalWyuPageBackdrop.current,
         shape = shape,
         cornerRadius = cornerRadius,
         blurRadius = 24f,
         // 卡片同色，而不是写死的白：深色模式下白色会让这些玻璃钮比卡片亮
         // 出一截，看着就是"白块"。
         wash = wyuGlassControlWash(),
+        elevation = elevation,
     )
     val dark = glass.dark
     Box(
@@ -1175,6 +1223,10 @@ internal fun WyuGlassCapsule(
 /**
  * Icon-only top bar button. The frosted glass disc stays behind the icon in
  * both the expanded and collapsed states.
+ *
+ * [popupAnchor] 让这颗钮成为玻璃菜单的收起端点：菜单打开期间按钮整体隐身，由菜单在同一个
+ * 矩形里接管（圆角、图标副本都在那里），所以看上去是按钮自己长成了菜单，而不是松手后
+ * 按钮先弹回去、菜单再飘出来。
  */
 @Composable
 private fun WyuTopBarGlassButton(
@@ -1183,13 +1235,15 @@ private fun WyuTopBarGlassButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    popupAnchor: GlassPopupAnchor? = null,
     iconSize: Dp = 24.dp,
 ) {
     val dark = LocalWyuDarkTheme.current
     val onSurface = MiuixTheme.colorScheme.onSurface
     val view = LocalView.current
     val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
+    val fingerDown by interaction.collectIsPressedAsState()
+    val pressed = fingerDown
     val iconAlpha by animateFloatAsState(
         targetValue = when {
             !enabled -> if (dark) 0.4f else 0.3f
@@ -1202,6 +1256,13 @@ private fun WyuTopBarGlassButton(
     Box(
         modifier = modifier
             .size(48.dp)
+            .then(
+                if (popupAnchor != null) {
+                    Modifier.glassPopupAnchor(popupAnchor, cornerRadius = 22.dp)
+                } else {
+                    Modifier
+                },
+            )
             .clip(CircleShape)
             .clickable(
                 interactionSource = interaction,
@@ -1314,6 +1375,7 @@ fun WyuTopBarIconButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    popupAnchor: GlassPopupAnchor? = null,
 ) {
     WyuTopBarGlassButton(
         icon = icon,
@@ -1321,6 +1383,7 @@ fun WyuTopBarIconButton(
         onClick = onClick,
         modifier = modifier,
         enabled = enabled,
+        popupAnchor = popupAnchor,
     )
 }
 
@@ -1655,13 +1718,21 @@ fun WyuFloatingTabs(
 }
 
 /**
- * Page transition timings: the pushed page is a full-width sheet that slides
- * in from the right over 400ms while the page underneath is nudged left and
- * pressed down a touch; a pop slides the sheet back out, pushing the revealed
- * page right as it lifts back up and brightens.
+ * 全局动画速率。1f 是原来的节奏，>1f 整体加快：页面推拉、遮罩压暗、卡片变形、
+ * 对话框淡入都按它等比缩短。想统一调快调慢只改这一个数，别在各处零散改时长。
+ * 只想让「收尾」更利落（落地回弹、背景与壁纸的最后一点移动）时不要动这里，
+ * 改 [CardMorph] 里的 exit 弹簧与 `MorphHandOffFadeMillis`。
  */
-const val WyuNavEnterMillis = 400
-const val WyuNavExitMillis = 400
+const val WyuMotionSpeed = 1f
+
+/**
+ * Page transition timings: the pushed page is a full-width sheet that slides
+ * in from the right over 400ms while the page underneath travels left by
+ * [WyuNavParentShiftFraction] — sideways only, it keeps its size; a pop slides
+ * the sheet back out, pushing the revealed page back right.
+ */
+val WyuNavEnterMillis = (400 / WyuMotionSpeed).toInt()
+val WyuNavExitMillis = (400 / WyuMotionSpeed).toInt()
 
 /**
  * Accelerate-then-decelerate ease-in-out with a slightly longer deceleration
@@ -1679,9 +1750,12 @@ val WyuNavEasing = CubicBezierEasing(0.4f, 0f, 0.1f, 1f)
  */
 val WyuTabEasing = CubicBezierEasing(0.25f, 0f, 0.02f, 1f)
 
-/** How the covered page recedes under a push. */
+/**
+ * How far the covered page travels under a push. It is a pure sideways shift:
+ * the parent keeps its own size (a scale would read as the page being pressed
+ * down), so this is the only knob for how much travel the background shows.
+ */
 const val WyuNavParentShiftFraction = 0.06f
-const val WyuNavParentScale = 0.94f
 
 /**
  * Corner radius the moving sheet wears while it travels.
@@ -1702,22 +1776,25 @@ private fun rememberWyuNavPageCorner(): Dp {
 
 /** Black scrim laid over the page underneath a pushed page. */
 const val WyuPageCoveredScrim = 0.40f
-const val WyuPageDimInMillis = 400
-const val WyuPageDimOutMillis = 400
+val WyuPageDimInMillis = 400
+// Brightening a page revealed by a pop is the tail of that gesture, not a
+// gesture of its own: it finishes before the sheet has finished sliding out.
+val WyuPageDimOutMillis = 320
 
 /**
  * Hosts one navigation destination.
  *
  * A pushed page enters as a full-width sheet sliding in from the right,
- * holding large corners while it travels and squaring off in the landing
- * tail; the page underneath is nudged left, pressed down a touch and dims
- * under a 40% scrim. A pop slides the sheet back out, pushing the revealed
- * page right as it lifts back up, its dim scrim brightening away. All
+ * holding the display's own corner while it travels and squaring off only
+ * once it has landed; the page underneath keeps its size and only travels
+ * left under a 40% scrim. A pop slides the sheet back out with that same
+ * corner, pushing the revealed page back right the same way, its dim scrim
+ * brightening away. All
  * animated values are read in the draw phase, so a transition never
  * recomposes page content. [startSharp] and [startDimmed] mark pages that
- * appear without a slide (cold start, card morphs, or a page revealed by a
- * pop), so they never flash rounded corners and a revealed page starts out
- * dimmed like the page it was under.
+ * appear without a slide (cold start, card morphs), so they never flash
+ * rounded corners and a revealed page starts out dimmed like the page it was
+ * under.
  */@Composable
 fun WyuPageEffects(
     modifier: Modifier = Modifier,
@@ -1729,6 +1806,11 @@ fun WyuPageEffects(
     content: @Composable () -> Unit,
 ) {
     val pageCorner = rememberWyuNavPageCorner()
+    // The sheet's corner is the display's own corner, drawn with the same
+    // continuous-corner squircle the morph window lands on. A plain rounded rect
+    // is a circular arc, which on a body with squircle corners cuts inside the
+    // machine's arc and leaves a sliver at every corner of the travel.
+    val raisedShape = remember(pageCorner) { WyuSquircleShape(pageCorner) }
     val corner = remember(pageCorner) {
         Animatable(if (startSharp) 0f else pageCorner.value)
     }
@@ -1744,28 +1826,37 @@ fun WyuPageEffects(
             )
         }
         when {
-            // Detaching for a pop: the sheet picks its card corners back up
-            // as it starts to move.
-            leaving -> corner.animateTo(
-                targetValue = pageCorner.value,
-                animationSpec = tween(WyuNavExitMillis / 2, easing = WyuNavEasing),
-            )
-            // Landing from a push: hold the corners through the travel and
-            // melt them away only in the final approach.
-            active -> corner.animateTo(
-                targetValue = 0f,
-                animationSpec = tween(
-                    durationMillis = WyuNavEnterMillis / 2,
-                    delayMillis = WyuNavEnterMillis / 2,
-                    easing = WyuNavEasing,
-                ),
-            )
-            // Covered pages keep a square shape: the page underneath never
-            // moves, so nothing should peek through its corners.
-            else -> corner.animateTo(
-                targetValue = 0f,
-                animationSpec = tween(WyuNavEnterMillis / 2, easing = WyuNavEasing),
-            )
+            // Detaching for a pop: the sheet takes the display radius on its
+            // first frame. At rest the page is flush and the machine's own arc
+            // clips a square page and a rounded one to the very same picture, so
+            // picking it up here is invisible — and the sheet then travels with
+            // an edge that sits exactly on the glass.
+            leaving -> corner.snapTo(pageCorner.value)
+            // Arriving: hold that same radius for the whole travel, then square
+            // off in a single frame once the sheet has landed. Melting it from
+            // 55% of the way in left the last frames of every push sliding as a
+            // square sheet, its corner cutting straight across the arc of the
+            // screen instead of riding it.
+            active -> if (startSharp) {
+                corner.snapTo(0f)
+            } else {
+                corner.snapTo(pageCorner.value)
+                corner.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(
+                        // One travel's worth of clock, stepped so the radius is
+                        // held to the last frame and squares off in the very
+                        // same one. A zero-length tween with a delay does not
+                        // wait: it evaluates its single frame immediately and
+                        // drops the corner on the first frame of the travel.
+                        durationMillis = WyuNavEnterMillis,
+                        easing = Easing { fraction -> if (fraction >= 1f) 1f else 0f },
+                    ),
+                )
+            }
+            // Covered pages keep a square shape: they only shift sideways, so
+            // rounded corners would bare the wallpaper at their edges.
+            else -> corner.snapTo(0f)
         }
     }
     Box(
@@ -1773,8 +1864,9 @@ fun WyuPageEffects(
             .fillMaxSize()
             .graphicsLayer {
                 val cornerPx = corner.value.dp.toPx()
-                shape = RoundedCornerShape(cornerPx)
-                clip = cornerPx > 0.5f
+                val rounded = cornerPx > 0.5f
+                shape = if (rounded) raisedShape else RectangleShape
+                clip = rounded
             },
     ) {
         content()

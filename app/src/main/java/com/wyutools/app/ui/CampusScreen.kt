@@ -36,9 +36,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -73,9 +71,11 @@ import kotlin.math.pow
 import kotlinx.coroutines.delay
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
+import top.yukonga.miuix.kmp.basic.DropdownItem
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
@@ -91,6 +91,17 @@ fun CampusScreen(
     val ui by vm.ui.collectAsState()
     val scrollState = rememberScrollState()
     val collapseFraction = rememberWyuCollapseFraction(scrollState)
+    // 顶栏原本是「账号管理」「设置」并排两颗玻璃钮，收成一颗「更多」，点开是玻璃菜单。
+    var showActions by remember { mutableStateOf(false) }
+    val actionsAnchor = rememberGlassPopupAnchor()
+    val actionsEntries = remember {
+        listOf(
+            wyuMenuGroup(
+                DropdownItem(text = "账号管理", onClick = { onOpenAccounts() }),
+                DropdownItem(text = "设置", onClick = { vm.openSettings() }),
+            ),
+        )
+    }
 
     // Probing is cheap and decides what the button does, so it runs on every visit.
     LaunchedEffect(Unit) {
@@ -112,17 +123,20 @@ fun CampusScreen(
                     )
                 },
                 actions = {
-                    WyuTopBarIconButton(
-                        icon = Icons.Filled.Person,
-                        contentDescription = "账号管理",
-                        onClick = onOpenAccounts,
-                    )
-                    WyuTopBarIconButton(
-                        icon = Icons.Filled.Settings,
-                        contentDescription = "设置",
-                        onClick = vm::openSettings,
+                    WyuTopBarMoreButton(
+                        popupAnchor = actionsAnchor,
+                        onClick = { showActions = true },
                     )
                 },
+            )
+        },
+        popupLayer = { backdrop ->
+            WyuTopBarMoreMenu(
+                show = showActions,
+                onDismiss = { showActions = false },
+                anchor = actionsAnchor,
+                backdrop = backdrop,
+                entries = actionsEntries,
             )
         },
     ) { padding ->
