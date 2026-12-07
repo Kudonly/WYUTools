@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -43,14 +44,13 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -61,33 +61,26 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
 import com.wyutools.app.SharedCardSnapshot
 import com.wyutools.app.SharedHomeLayers
-import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.squircle.addSquircleRect
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.exp
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import kotlin.math.sin
 
 /**
- * Which window a morph paints. The two are deliberately separate pipelines —
- * they share the backdrop, the springs and the geometry, but nothing about the
- * window's surface, corner or fill is shared.
+ * Which window a morph paints. Both share the backdrop, the springs, the
+ * geometry and the iOS 11 fill model: the window is filled from the window's
+ * own surface column and the content is never stretched — the card is just a
+ * bigger tile.
  *
- * [Card] is the home screen's 常用卡片. It is **frozen**: its constants and its
- * draw function live in one block (see [drawCardWindow]) and nothing else feeds
- * them, so retuning the tile morph can never change how a card opens.
+ * [Card] is the home screen's 常用卡片.
  *
  * [Tile] is everything that is not a card — the 更多 icons and the round top bar
- * buttons. It follows the iOS 11 model measured off the reference clip: the
- * window is filled from the tile's own surface and its glyph is never stretched.
+ * buttons.
  */
 enum class WyuMorphStyle {
     Card,
@@ -126,66 +119,9 @@ private const val MorphBlurEnd = 0.95f
 private val MorphBackdropBlur = 14.dp
 
 // ---------------------------------------------------------------------------
-// 常用卡片 — FROZEN PIPELINE
-//
-// The card entries have their own window, restored to what they looked like
-// before the tile work: the card snapshot is stretched into the growing window
-// as one piece and dissolves into the page. Nothing below is read by any other
-// entry, and no constant outside this block affects it, so later changes to the
-// tile morph leave the cards exactly as they are.
-//
-// Touch these four numbers only when the cards themselves are being asked about.
-// ---------------------------------------------------------------------------
-
-/** The card holds on the way open, then dissolves into the page. */
-private const val CardWindowFadeStart = 0.15f
-private const val CardWindowFadeEnd = 0.70f
-
-/** Mirror of the above on the way back: the card condenses out of the page. */
-private const val CardWindowReturnFadeStart = 0.30f
-private const val CardWindowReturnFadeEnd = 0.85f
-
-/**
- * The card as its window: one stretch of the snapshot over the whole hole.
- *
- * A card is a small rounded rectangle that becomes a large rounded rectangle,
- * so stretching it is the honest description of what happens — the card *is*
- * the window. That is why the cards keep this and the tiles do not: a tile is a
- * glyph on a colour, and stretching it would squash the glyph.
- */
-private fun DrawScope.drawCardWindow(
-    card: ImageBitmap,
-    hole: MorphHole,
-    alpha: Float,
-) {
-    if (alpha <= 0f || hole.rect.width <= 0f || hole.rect.height <= 0f) return
-    drawImageIntoRect(card, hole.rect, alpha)
-}
-
-// ---------------------------------------------------------------------------
 // Tiles (更多 icons / top bar buttons) — iOS 11 fill model
+// 卡片与 Tile 共用这一套一镜到底管线：起点图骑窗口头部 + 底行像素向下延伸。
 // ---------------------------------------------------------------------------
-
-/**
- * The card's *surface* is what fills the window while it opens; its content
- * rides on top and dissolves before the surface does.
- *
- * Drawing the tile bitmap straight into the window squashes everything printed
- * on it: a tile is square, a phone window is tall, and the aspect changes the
- * whole way. iOS 11 fills instead — the icon's background becomes the window and
- * the glyph stays at its own size on top. Same here: the surface is a single
- * column of the bitmap stretched to the window (a gradient cannot distort), and
- * the content is drawn at its natural size, so it is never stretched at all.
- *
- * The window starts covered by the tile's surface alone. The reference clip
- * shows the glyph gone within the first frames — only the colour travels: by the
- * third frame the window is already the page's own light surface, so the colour
- * has to be off the screen long before the window is. It is timed against the
- * clip, not against the mask, and it is a colour fade only — the hole itself
- * never softens, so no edge is ever left fuzzy by it.
- */
-private const val MorphCardFillFadeStart = 0.25f
-private const val MorphCardFillFadeEnd = 0.60f
 
 /**
  * When the artwork leaves — and, mirrored, when it comes back.
@@ -196,36 +132,207 @@ private const val MorphCardFillFadeEnd = 0.60f
  * look like it is being carried along. [MorphCardContentFadeEnd] is the only
  * number worth touching — it is when the artwork is gone.
  *
- * The close reads the same two numbers backwards ([morphArtworkAlpha]): the
- * artwork is invisible until the mirrored point and only then fades back in, so
- * the icon reappears *late*, when the window is already nearly the tile again.
- * Mirroring like this is what makes the return a reversal of the open rather
- * than a separate animation with its own timings.
+ * 退回方向不另立一套曲线：`progress` 本身就是窗口的几何进度（打开 0→1，
+ * 退回 1→0），同一位置取值相同，所以退回到 0.24 以下图形才重新浮出来。
+ * 这既是镜像，也是打断能接住的前提——按时间(fraction)取的第二套曲线会在
+ * 打断那一帧和打开方向的 alpha 对不上，窗口里就会闪一下。
  */
 private const val MorphCardContentFadeStart = 0f
 private const val MorphCardContentFadeEnd = 0.24f
 
 /**
- * The artwork's opacity while opening, and its mirror while closing.
+ * The artwork's opacity, read on the window's own geometry.
  *
- * Both are written here rather than inline at the two draw sites so the pair
- * cannot drift apart: the second is literally the first with the axis flipped,
- * which is what keeps the icon's departure and its return symmetric.
+ * One curve, no direction: 1 while the window is still the icon, 0 once it has
+ * grown past [MorphCardContentFadeEnd]. Opening, interrupting and returning all
+ * read it, so the value on screen never jumps when a move reverses.
  */
 private fun morphArtworkAlpha(progress: Float): Float =
     1f - smoothstep(MorphCardContentFadeStart, MorphCardContentFadeEnd, progress)
 
-private fun morphArtworkReturnAlpha(fraction: Float): Float =
-    smoothstep(1f - MorphCardContentFadeEnd, 1f - MorphCardContentFadeStart, fraction)
+/**
+ * Tile 的「表面」时钟 —— 恢复成合流以前那套：图标不跟着窗口变形，而是把
+ * 它自己的一列颜色铺满窗口，图形骑在窗口头部按自己的比例画。
+ *
+ * 表面比图形晚走一步：图形在 0.24 就消失，表面留到 0.60，让窗口在图形离开
+ * 之后仍然带着图标自己的颜色，再渐隐成页面。同样只读 progress，不读方向。
+ */
+private const val MorphCardFillFadeStart = 0.25f
+private const val MorphCardFillFadeEnd = 0.60f
 
-/** The tile's colour surface, on the same pair of clocks as the artwork: it
- *  leaves once the window is the page's own, and comes back while the window is
- *  still large enough for the colour to be read as a surface rather than a tile. */
 private fun morphSurfaceAlpha(progress: Float): Float =
     1f - smoothstep(MorphCardFillFadeStart, MorphCardFillFadeEnd, progress)
 
-private fun morphSurfaceReturnAlpha(fraction: Float): Float =
-    smoothstep(1f - MorphCardFillFadeEnd, 1f - MorphCardFillFadeStart, fraction)
+/**
+ * 卡片底部那层填充的时钟 —— 和 Tile 的表面分开走。
+ *
+ * 卡片的窗口里同一时刻只留一份主体：卡片图形淡出之后立刻就是页面，中间不再
+ * 经过一层铺满窗口的色块。填充只负责卡片底边以下、窗口向下伸展出来的那一条，
+ * 颜色取自卡片自己最下面一行像素，所以它连"色块"都不算——它是卡片底边被拉
+ * 长的影子，横向还保留着卡片自己的颜色分布。
+ *
+ * 它的时钟**与卡片图形同步**：卡片还在的时候它是卡片的下半截（底边被拉长），
+ * 卡片淡出的同时它一起淡出，所以任何一帧里窗口只有"卡片被拉长"和"页面"两种
+ * 状态，中间不存在一段只剩色带的空窗。
+ */
+private const val MorphCardFootFadeStart = 0.02f
+private const val MorphCardFootFadeEnd = 0.28f
+
+private fun morphCardFootAlpha(progress: Float): Float =
+    1f - smoothstep(MorphCardFootFadeStart, MorphCardFootFadeEnd, progress)
+
+// 退回方向不再单独给底行一条时钟：退出的图形层整块按不透明画，页面的淡出
+// 时钟负责把它露出来——见 [CardReturnOverlay]。落地那一段由页面快照盖着，
+// 不会再出现"卡片底边下多一条横带"的过冲残影。
+
+/**
+ * Tile 的表面填充：取图标自己靠左的一列颜色，纵向铺满整个窗口。
+ *
+ * 这是合流以前 Tile 一直用的方案，恢复回来：图标是方块、窗口是竖长条，直接
+ * 把图标画进窗口会把上面的字形一起拉变形。iOS 的做法是让背景色成为窗口、
+ * 字形维持自己的比例浮在上面——这里同样只拉伸一列颜色（渐变拉多少倍都看
+ * 不出来），图形由 [tileContentRect] 按自己的宽高比画在窗口头部。
+ *
+ * 采样列取左侧 12%（字形与标签都不落在那儿），纵向从 22% 处开始：圆图标的
+ * 上下圆角是透明的，取进去会把透明拉成一条横带。
+ */
+private fun DrawScope.drawCardSurface(image: ImageBitmap, rect: Rect, alpha: Float) {
+    if (alpha <= 0f || rect.width <= 0f || rect.height <= 0f || image.width <= 0) return
+    val column = (image.width * 0.12f).roundToInt().coerceIn(0, image.width - 1)
+    val inset = (image.height * 0.22f).roundToInt().coerceIn(0, image.height / 3)
+    val srcHeight = (image.height - inset * 2).coerceAtLeast(1)
+    drawImage(
+        image = image,
+        srcOffset = IntOffset(column, inset),
+        srcSize = IntSize(1, srcHeight),
+        dstOffset = IntOffset(rect.left.roundToInt(), rect.top.roundToInt()),
+        dstSize = IntSize(rect.width.roundToInt(), rect.height.roundToInt()),
+        alpha = alpha,
+        filterQuality = FilterQuality.Low,
+    )
+}
+
+/**
+ * 窗口头部以下那段：把起点图**最底部一行**像素铺成整块。卡片专用。
+ *
+ * 把卡片每一行压成一个像素（行平均）铺满窗口，出来是一张竖直渐变的模糊色
+ * 卡——那正是"填充色"。现在只取一行：横向是卡片底边本身，纵向 1px 撑满，
+ * 等于把下沿往下重复铺开，看起来是卡片被拽长了，而不是另画了一块颜色垫在
+ * 它下面。底行整行保留（已由 [cornerFilled] 补成实色），两端圆角也拿到卡片
+ * 自己的边缘色。
+ */
+private fun DrawScope.drawFoot(strip: ImageBitmap, rect: Rect, alpha: Float) {
+    if (alpha <= 0f || strip.width <= 0 || rect.width <= 0f || rect.height <= 0.5f) return
+    // 采样行是整行、已把圆角外补成实色（[cornerFilled]），所以横向拉满窗口
+    // 宽时两端带的是卡片自己的圆角边缘色，不会是透明。
+    drawImage(
+        image = strip,
+        srcOffset = IntOffset.Zero,
+        srcSize = IntSize(strip.width.coerceAtLeast(1), 1),
+        dstOffset = IntOffset(rect.left.roundToInt(), rect.top.roundToInt()),
+        dstSize = IntSize(rect.width.roundToInt(), rect.height.roundToInt()),
+        alpha = alpha,
+        filterQuality = FilterQuality.Low,
+    )
+}
+
+/**
+ * 把起点图四个圆角外侧的透明像素，用它自己那一行最靠边的实心像素铺平。
+ *
+ * 快照是卡片/图标自己那一层录制下来的，圆角以外是透明的。窗口放大时圆角会
+ * 一路长到机身圆角（比起点图的大），那一圈多出来的地方就没有像素——二级
+ * 页面从角里透出来，看起来正是"圆角没填充到取色"。iOS 的图标拉伸是同一个
+ * 思路的反面：`resizableImage(withCapInsets:)` 让圆角保持原样、中间拉伸，
+ * 图标的圆角区始终有它自己的颜色。这里不去变形内容，只把透明的地方补成
+ * 该行边缘色——窗口的 squircle 决定了外形，补进去的颜色只会在圆角多出来
+ * 的那一圈里露出来。
+ *
+ * 阈值取该行最大 alpha 的 94%：玻璃卡片整层可能是半透明的，写死 255 会
+ * 一行都找不到边界。
+ */
+private fun cornerFilled(src: Bitmap): Bitmap? = runCatching {
+    val w = src.width
+    val h = src.height
+    if (w <= 2 || h <= 2) return@runCatching null
+    // HARDWARE 位图（GraphcisLayer 直接导出的那种）不能 copy 成可写位图，
+    // 退回软画布再录一遍，颜色与像素位置都不变。
+    val out = src.copy(Bitmap.Config.ARGB_8888, true) ?: runCatching {
+        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
+            android.graphics.Canvas(it).drawBitmap(src, 0f, 0f, null)
+        }
+    }.getOrNull() ?: return@runCatching null
+    val row = IntArray(w)
+    var changed = false
+    for (y in 0 until h) {
+        out.getPixels(row, 0, w, 0, y, w, 1)
+        var maxA = 0
+        for (x in 0 until w) {
+            val a = row[x] ushr 24
+            if (a > maxA) maxA = a
+        }
+        if (maxA <= 0) continue
+        val threshold = maxA - (maxA shr 4)
+        var l = 0
+        while (l < w && (row[l] ushr 24) < threshold) l++
+        if (l >= w) continue
+        var r = w - 1
+        while (r > l && (row[r] ushr 24) < threshold) r--
+        if (l == 0 && r == w - 1) continue
+        val leftColor = row[l] or (0xFF shl 24)
+        val rightColor = row[r] or (0xFF shl 24)
+        for (x in 0 until l) row[x] = leftColor
+        for (x in r + 1 until w) row[x] = rightColor
+        out.setPixels(row, 0, w, 0, y, w, 1)
+        changed = true
+    }
+    if (!changed) {
+        // 一个透明像素都没有（或不全是圆角）：原图就是最合适的。
+        out.recycle()
+        return@runCatching null
+    }
+    out
+}.getOrNull()
+
+/**
+ * [cornerFilled] 的结果缓存。打开时录的那张快照，关闭时还是同一张对象：一次
+ * 打开只该算一次。只留最近三张，够覆盖"退回后被下一次点击打断"的情形。
+ */
+private val CornerFillCache = object : java.util.LinkedHashMap<Bitmap, Bitmap?>(4, 0.75f, true) {
+    override fun removeEldestEntry(
+        eldest: MutableMap.MutableEntry<Bitmap, Bitmap?>,
+    ): Boolean = size > 3
+}
+
+private fun filledCardFor(src: Bitmap): Bitmap? = synchronized(CornerFillCache) {
+    if (CornerFillCache.containsKey(src)) {
+        CornerFillCache[src]
+    } else {
+        cornerFilled(src).also { CornerFillCache[src] = it }
+    }
+}
+
+/**
+ * 填充的采样源：起点图**底边那一行**颜色，整行保留。
+ *
+ * 只取一行：把卡片每一行压成一个像素（行平均）铺满窗口，出来就是一张竖直
+ * 渐变的模糊色卡——那是用户一眼就看出来的"填充色"。一行则不然：横向还是
+ * 起点图自己的颜色分布，纵向只有 1px 被撑开，读起来是它被往下扯长。
+ *
+ * 整行而不是中间那一段：两端的圆角处也有它自己的颜色（圆角边缘的高光/暗边，
+ * 已由 [cornerFilled] 补成实色），裁掉再拉伸的话，窗口底部那两个角就只能
+ * 拿到中间色，跟卡片的边缘对不上——也就是"圆角没取到色"。保留整行的代价
+ * 只有 4·w 字节，横向拉满时纹理会被抽稀，抹平字迹的效果一样有。
+ */
+private fun footRow(bitmap: Bitmap): ImageBitmap? = runCatching {
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w <= 1 || h <= 1) return@runCatching null
+
+    // 底边往上 7%：再往上会取到起点图里的文字行（拉伸后浮起一排被扯宽的字），
+    // 而最底下那一两个像素又落在抗锯齿的收边上。
+    val y = (h * 0.93f).roundToInt().coerceIn(0, h - 1)
+    Bitmap.createBitmap(bitmap, 0, y, w, 1).asImageBitmap()
+}.getOrNull()
 
 /**
  * Exponent of the foot's travel, the reason a tile ends up *stretched*.
@@ -260,7 +367,7 @@ internal val MorphBlurSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
  * still trails it, and the wallpaper is still the last thing to come to rest.
  */
 private const val MorphOpenStiffness = 250f
-private const val MorphCloseStiffness = 220f
+private const val MorphCloseStiffness = 170f
 
 /**
  * 全局速率换算成弹簧刚度。弹簧的固有频率是 √stiffness，想缩短到 1/speed 的
@@ -277,8 +384,55 @@ private fun morphSpring(stiffness: Float, damping: Float = 1f) = spring<Float>(
 
 /** The only two specs in the app: every icon, card and window shares them, so
  *  nothing can drift into its own curve. */
-private val MorphOpenSpring = morphSpring(speedUpStiffness(MorphOpenStiffness))
-private val MorphCloseSpring = morphSpring(speedUpStiffness(MorphCloseStiffness))
+/**
+ * The close is deliberately the one underdamped window spring: a window that
+ * has travelled this far should carry its momentum into the landing instead of
+ * stopping where it is aimed. The damping is tuned so the ride past the card
+ * reads as a small proportional shrink past the target and a pull back through
+ * it — one continuous motion, no separate bounce. Lower it for a bigger
+ * rebound, raise it for a calmer landing.
+ */
+private const val MorphCloseDamping = 0.82f
+
+// 三个弹簧都必须是 getter，不能是初始化时算好的常量。WyuMotion.speed 是
+// 运行时可变的（adb settings 实时生效），刚度要在**取用那一刻**换算，改速率
+// 才会立刻改变动画长度。写成顶层 val 的话，类初始化时 speed 还是 1，之后
+// 无论怎么改都按 1 的刚度跑。
+private val MorphOpenSpring: SpringSpec<Float>
+    get() = morphSpring(speedUpStiffness(MorphOpenStiffness))
+private val MorphCloseSpring: SpringSpec<Float>
+    get() = morphSpring(
+        speedUpStiffness(MorphCloseStiffness),
+        damping = MorphCloseDamping,
+    )
+
+/**
+ * The close is a two-stage ride: the brisk main spring above covers the travel
+ * down to the last [MorphCloseTailHandoff] of the distance unchanged, then the
+ * window is handed — value and velocity intact, no seam — to a much softer
+ * underdamped spring that plays the landing ring: the shrink past the card and
+ * the pull back. Splitting the stages is what lets the ring be slowed on its
+ * own ([MorphTailStiffness]) without touching the shrink's curve.
+ *
+ * The hand-off fires *before* the crossing on purpose. At the crossing itself
+ * the crisp main spring has almost no speed left ([MorphCloseDamping] is high),
+ * and a tail spring handed that near-zero momentum cannot dip — the ring dies
+ * at a couple of percent, invisible. Starting the hand-off while the window
+ * still carries real speed gives the soft spring something to ring with; the
+ * arriving speed is passed through [MorphTailVelocityKeep] (1.0 = exactly
+ * continuous; anything else is a velocity step at the seam) to
+ * land the dip at the wanted depth (amplitude ~ velocity ÷ ring frequency).
+ */
+private const val MorphCloseTailHandoff = 0.16f
+private const val MorphTailStiffness = 90f
+private const val MorphTailDamping = 0.68f
+private const val MorphTailVelocityKeep = 1.0f
+
+private val MorphCloseTailSpring: SpringSpec<Float>
+    get() = morphSpring(
+        speedUpStiffness(MorphTailStiffness),
+        damping = MorphTailDamping,
+    )
 
 /**
  * The backdrop closes on its own, softer spring.
@@ -291,13 +445,11 @@ private val MorphCloseSpring = morphSpring(speedUpStiffness(MorphCloseStiffness)
  * swapped only after both springs have finished, so the final frame still
  * matches the live home exactly and nothing jumps when it comes off.
  *
- * This is the one spring in the app that is underdamped, and it is the one the
- * icons ride: on its way home it is carried past its resting size and pulled
- * back, which is the only rebound in the close ([exitIconSettle] turns that
- * overshoot into a legible pop). The window and the wallpaper stay critically
- * damped — a shape that stops where it is aimed.
+ * The backdrop is underdamped, so on its way home it is carried very slightly
+ * past its resting size and pulled back; the pop the eye reads comes from the
+ * exiting window itself ([animateExit]'s tail ring), not from this layer.
  */
-private const val MorphBackdropExitStiffness = 280f
+private const val MorphBackdropExitStiffness = 110f
 private const val MorphBackdropExitDamping = 0.55f
 private val MorphBackdropExitSpring = morphSpring(
     stiffness = speedUpStiffness(MorphBackdropExitStiffness),
@@ -316,87 +468,11 @@ private val MorphBackdropExitSpring = morphSpring(
  *
  * It is critically damped like everything else: the wallpaper is the frame the
  * whole screen sits in, and a frame that rings is a frame whose edges can be
- * seen moving. The elasticity of the close lives one layer up, on the icons
- * ([exitIconSettle]), where it can bounce without revealing anything.
+ * seen moving. The elasticity of the close lives on the exiting window itself
+ * ([animateExit]'s tail ring), not on any home layer.
  */
-private const val MorphWallpaperExitStiffness = 180f
+private const val MorphWallpaperExitStiffness = 70f
 private val MorphWallpaperExitSpring = morphSpring(speedUpStiffness(MorphWallpaperExitStiffness))
-
-/**
- * The close's rebound, and the only place it is allowed: the icons.
- *
- * The wallpaper comes home on a straight, one-way exponential and stops dead. The
- * icons on top of it do not — they are a separate capture with no background of
- * their own, so they can be carried past their resting size and pulled back
- * without any edge becoming visible. That is what a real spring does under a
- * shrinking surface, and it is the part of the motion the eye reads as settling.
- *
- * The rebound is not a second animation bolted on: it is the backdrop spring's
- * own overshoot, [MorphBackdropExitSpring] being underdamped. Once the spring
- * passes 1 the pull (1 − progress) goes negative, and negative means the icons
- * are drawn *larger* than home — a pop outwards from the centre, then a smaller
- * swing the other way, decaying back to exactly 0 on the last frame, so the
- * hand-over to the live home stays pixel-exact.
- *
- * The overshoot of a damped spring is only a few percent, which is the right
- * physics but too small to read at this scale, so it is amplified as it comes
- * into play ([MorphIconReboundGain]). The gain fades in over the last stretch
- * before the spring reaches home, so the amplification only ever touches the
- * ringing part and never the shrink itself. Raise it to make the bounce more
- * obvious (3.5 is a good "show me" setting), lower it to make the landing calm.
- */
-private const val MorphIconReboundGain = 2.4f
-
-private fun exitIconSettle(progress: Float): Float {
-    val gain = 1f + (MorphIconReboundGain - 1f) * smoothstep(0.90f, 1f, progress)
-    return (1f - progress) * gain
-}
-
-/**
- * The window's own landing rebound, as a scale about its centre.
- *
- * The home settles with a bounce ([exitIconSettle]) but the window used to come
- * in on a straight line and simply stop on the card. A surface that has travelled
- * this far should carry its momentum into the landing: it closes a little past
- * the card it is aiming at, is pulled back through it and comes to rest exactly
- * on it. That is what this curve does, and it is the only motion left in the
- * close that the eye can still see at the end.
- *
- * One damped cycle over the tail: the inward dip is the landing, the much
- * smaller outward swing is the spring giving the overshoot back, and the envelope
- * reaches zero exactly on the last frame so the hand-over to the live card is
- * pixel-exact. Everything is scaled about the window's centre, radius included,
- * so the shape keeps its proportions through the dip instead of looking squashed.
- *
- * Safe only because the card's own slot is empty while it flies
- * ([WyuMorphPageState.flyingRoute]): the dip reveals whatever is behind the
- * window, and behind it is the wallpaper, not a second copy of the card.
- */
-private const val MorphWindowLandRebound = 0.08f
-private const val MorphWindowLandReboundStart = 0.55f
-
-private fun exitWindowSettle(fraction: Float): Float {
-    val t = ((fraction - MorphWindowLandReboundStart) /
-        (1f - MorphWindowLandReboundStart)).coerceIn(0f, 1f)
-    if (t <= 0f) return 1f
-    val envelope = smoothstep(0f, 0.12f, t) * (1f - smoothstep(0.84f, 1f, t))
-    return 1f - MorphWindowLandRebound * sin(2f * PI.toFloat() * t) *
-        exp(-3.2f * t) * envelope
-}
-
-/** [hole] scaled about its centre by the landing rebound at [fraction]. */
-private fun landedWindow(hole: MorphHole, fraction: Float): MorphHole {
-    val settle = exitWindowSettle(fraction)
-    if (settle >= 0.9995f) return hole
-    val halfWidth = hole.rect.width * settle / 2f
-    val halfHeight = hole.rect.height * settle / 2f
-    val cx = hole.rect.center.x
-    val cy = hole.rect.center.y
-    return MorphHole(
-        Rect(cx - halfWidth, cy - halfHeight, cx + halfWidth, cy + halfHeight),
-        hole.radius * settle,
-    )
-}
 
 /**
  * Hand-off speed every close starts with, in progress units per second.
@@ -414,7 +490,7 @@ private fun landedWindow(hole: MorphHole, fraction: Float): MorphHole {
  * then crawl. Keeping it proportional is what makes the whole close read as the
  * same gesture, just played slower.
  */
-private const val MorphExitVelocity = 2.5f * WyuMotionSpeed
+private val MorphExitVelocity: Float get() = 3.0f * WyuMotionSpeed
 
 /**
  * How long a return takes to stand down when a home tab switch begins under it.
@@ -425,24 +501,16 @@ private const val MorphExitVelocity = 2.5f * WyuMotionSpeed
 private const val YieldFadeMillis = 110
 
 /**
- * How long a landed window takes to dissolve into the live home.
+ * 落地那一刻不再给 overlay 留一段"淡出"。
  *
- * The stored card pixels carry no drop shadow — the capture is the card's own
- * layer, and the shadow lives outside it — so while the window is up the only
- * shadow on screen is the home capture's, which was recorded with the card
- * hidden. Removing the overlay the instant it landed therefore made the live
- * card's shadow pop in with the hand-over frame.
- *
- * By the time the window has landed and the backdrop clocks are home, the
- * overlay is pixel-for-pixel the live home apart from that shadow. Handing the
- * slot back and crossfading the still-identical overlay out lets the shadow
- * ease in (and any last sub-pixel difference settle) instead of cutting.
- *
- * Deliberately short: the overlay only carries the shadow, and lingering after
- * the window has landed reads as a frozen copy of the page — the whole motion
- * keeps its own pace, this ghost layer is what gets out of the way first.
+ * 原来这里会让 landed 的窗口再花几十毫秒淡出，本意是让卡片的投影（快照里
+ * 没有，它画在卡片外面）渐显。但源槽在落地帧就已经交回 live 元素了，淡出
+ * 的每一帧里同一块位置上都同时有"快照"和"live"两份内容：快照是打开那一瞬
+ * 录的（可能还是按下态），底色、边缘、抗锯齿都和 live 差一点点，两层半透明
+ * 叠起来就是一眼可见的重影。宁可让投影跟着硬切的那一帧一起出现，也不要这
+ * 段双影：交回源槽后窗口立刻停画（[CardReturnOverlay] 的 handingOff），
+ * 窗口里露出的就是 live 元素本身，overlay 下一帧直接卸掉。
  */
-private const val MorphHandOffFadeMillis = 60
 
 /**
  * The one way a window opens.
@@ -465,20 +533,71 @@ private suspend fun Animatable<Float, AnimationVector1D>.animateOpen(
  * The one way a window closes — the back gesture, the tap on the backdrop and
  * the reversal of an interrupted open all come through here.
  *
- * That is the guarantee: there is a single spec and a single hand-off velocity,
- * so the exits cannot drift apart again as the constants are retuned. Anything
- * that needs to close the window must call this, not [animateOpen].
+ * The close is a two-stage ride on one continuous line of motion: the main
+ * spring ([MorphCloseSpring]) covers the travel and hands off — value and
+ * velocity intact, no seam — to the soft tail spring ([MorphCloseTailSpring])
+ * that plays the landing ring. Both stages start with the same hand-off
+ * velocity floor, so the exits cannot drift apart again as the constants are
+ * retuned. Anything that needs to close the window must call this, not
+ * [animateOpen].
  */
 private suspend fun Animatable<Float, AnimationVector1D>.animateExit(
     target: Float,
     onProgress: (Float) -> Unit = {},
 ) {
-    animateMorphBySpring(
-        target = target,
-        spec = MorphCloseSpring,
-        onProgress = onProgress,
-        entryVelocity = MorphExitVelocity,
-    )
+    onProgress(value)
+    if (abs(target - value) <= 0.001f) {
+        snapTo(target)
+        onProgress(target)
+        return
+    }
+    // Point the hand-off the way the window has to travel; the extra velocity
+    // also feeds the landing overshoot, so it is sized for a brisk launch, not
+    // for the ring on its own.
+    val direction = if (target >= value) 1f else -1f
+    val span = abs(target - value)
+    // Short travel gets quadratically less launch: an interrupted open is
+    // already partway home, and the user is braking, not launching — throwing
+    // the full 3.0 at it turns the reversal into a jolt that reads as the
+    // page mask "suddenly shrinking and sliding right". A full-span close
+    // (span = 1) keeps exactly [MorphExitVelocity], so the deliberate back
+    // gesture is untouched.
+    val launch = MorphExitVelocity * span * span
+    // Stage one: the brisk approach, cut the moment the ring's share of the
+    // distance is all that is left. The live velocity must be captured inside
+    // the frame callback, *before* the job is cancelled: ending an animation
+    // wipes the Animatable's velocity to zero (Animatable.endAnimation resets
+    // the internal state's velocity vector even on cancellation), so reading
+    // it after join() always returns 0 and the tail spring would launch from
+    // a standstill — the visible stall at the seam.
+    var handoffVelocity = 0f
+    coroutineScope {
+        var job: kotlinx.coroutines.Job? = null
+        job = launch {
+            animateTo(target, MorphCloseSpring, initialVelocity = launch * direction) {
+                handoffVelocity = velocity
+                onProgress(this.value)
+                if ((target - this.value) * direction <= span * MorphCloseTailHandoff) {
+                    job?.cancel()
+                }
+            }
+        }
+        job.join()
+    }
+    // Belt and braces: if the hand-off somehow fired on a frame whose velocity
+    // had not been reported yet, still give the tail spring a launch that
+    // reads as carried momentum rather than a stop.
+    if (abs(handoffVelocity) < 0.05f) {
+        handoffVelocity = launch * direction * 0.6f
+    }
+    // Stage two: the landing. The soft underdamped spring carries the handed-off
+    // speed (scaled so the softer ride rings at the wanted depth)
+    // past the card and back — one slow, continuous ring.
+    animateTo(target, MorphCloseTailSpring, initialVelocity = handoffVelocity * MorphTailVelocityKeep) {
+        onProgress(this.value)
+    }
+    snapTo(target)
+    onProgress(target)
 }
 
 /**
@@ -499,9 +618,9 @@ private suspend fun Animatable<Float, AnimationVector1D>.animateMorphBySpring(
         onProgress(target)
         return
     }
-    // Point the hand-off the way the window has to travel; a critically damped
-    // spring does not overshoot with an initial velocity, so this only makes the
-    // launch brisker, never bouncier.
+    // Point the hand-off the way the window has to travel. On the underdamped
+    // close spring the extra velocity also feeds the landing overshoot, so it
+    // is sized for a brisk launch, not for the bounce on its own.
     val direction = if (target >= value) 1f else -1f
     animateTo(target, spec, initialVelocity = entryVelocity * direction) {
         onProgress(this.value)
@@ -590,13 +709,14 @@ private fun squirclePath(rect: Rect, radius: Float): Path {
 }
 
 /** Maps the whole image onto the whole screen, so the sharp and blurred copies align exactly. */
-private fun DrawScope.drawImageStretched(image: ImageBitmap) {
+private fun DrawScope.drawImageStretched(image: ImageBitmap, alpha: Float = 1f) {
     drawImage(
         image = image,
         srcOffset = IntOffset.Zero,
         srcSize = IntSize(image.width, image.height),
         dstOffset = IntOffset.Zero,
         dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
+        alpha = alpha,
         filterQuality = FilterQuality.Medium,
     )
 }
@@ -615,42 +735,13 @@ private fun DrawScope.drawImageIntoRect(image: ImageBitmap, rect: Rect, alpha: F
 }
 
 /**
- * Paints the card's surface over [rect] by stretching one column of the bitmap
- * across it — the gradient the card already carries, sampled just inside its
- * left edge, where neither glyph nor label ever sits.
- *
- * Stretching a *gradient* is invisible, which is the whole point: the window can
- * then be filled with the card's own colours at any aspect ratio without a
- * single pixel of content being squashed.
- */
-private fun DrawScope.drawCardSurface(image: ImageBitmap, rect: Rect, alpha: Float) {
-    if (alpha <= 0f || rect.width <= 0f || rect.height <= 0f || image.width <= 0) return
-    val column = (image.width * 0.12f).roundToInt().coerceIn(0, image.width - 1)
-    // The tile's own corners are transparent: sampling them would stretch that
-    // transparency into a band across the whole window. The sample therefore
-    // starts below the corner arc — 22% of the height clears the roundest tile
-    // in the app — and the opaque middle is stretched over the full rect.
-    val inset = (image.height * 0.22f).roundToInt().coerceIn(0, image.height / 3)
-    val srcHeight = (image.height - inset * 2).coerceAtLeast(1)
-    drawImage(
-        image = image,
-        srcOffset = IntOffset(column, inset),
-        srcSize = IntSize(1, srcHeight),
-        dstOffset = IntOffset(rect.left.roundToInt(), rect.top.roundToInt()),
-        dstSize = IntSize(rect.width.roundToInt(), rect.height.roundToInt()),
-        alpha = alpha,
-        filterQuality = FilterQuality.Low,
-    )
-}
-
-/**
  * The tile's artwork, hung from the middle of the window's top edge and drawn to
  * exactly its width.
  *
  * The window is already taller than the tile from the first frame — it is a
  * stretch, not a zoom — so the artwork cannot cover it and is not asked to: it
- * fills the *head*, at its own aspect, while [drawCardSurface] carries the tile's
- * colours down into the rest of the window. Filling the width is why the scale
+ * fills the *head*, at its own aspect, while [drawFoot] carries the tile's own
+ * bottom row down into the rest of the window. Filling the width is why the scale
  * needs no constant: it is whatever makes the bitmap meet the hole's sides, so
  * the very first frame is the tile pixel for pixel and nothing is ever squeezed.
  */
@@ -667,7 +758,17 @@ private fun tileContentRect(window: Rect, image: ImageBitmap): Rect {
     )
 }
 
-private data class MorphHole(val rect: Rect, val radius: Float)
+internal data class MorphHole(val rect: Rect, val radius: Float)
+
+/**
+ * 圆角从「起点图自己的」过渡到「机身圆角」的区间。
+ *
+ * 起步留一段空档（窗口还是卡片/图标本身时，圆角必须原样），后半程一路顶到
+ * 机身值，p = 1 时正好相等。曲线用 smoothstep，两端导数为 0，所以圆角的生长
+ * 不会有起停的顿挫，也不会在最后一帧"啪"地跳到最后的值。
+ */
+private const val MorphCornerGrowStart = 0.22f
+private const val MorphCornerGrowEnd = 1f
 
 private fun morphHole(
     progress: Float,
@@ -677,28 +778,36 @@ private fun morphHole(
     startRadius: Float,
     screenRadius: Float,
     style: WyuMorphStyle,
+    /** The close spring is underdamped, so the exit fraction rides past 1: the
+     *  hole must extrapolate below the card's rect instead of clamping to it,
+     *  or the rebound would be swallowed into a held last frame. */
+    allowOvershoot: Boolean = false,
 ): MorphHole {
-    val p = progress.coerceIn(0f, 1f)
+    val p = if (allowOvershoot) progress else progress.coerceIn(0f, 1f)
 
-    // A card is one rectangle zooming into another: every edge shares the
-    // progress and both radii tween across the whole move.
-    if (style == WyuMorphStyle.Card) {
+    // The close's overshoot: the spring rides the window past the card, so
+    // past p = 0 the hole shrinks *proportionally* about the card's own centre
+    // — every edge and the radius by the same factor — instead of being
+    // squeezed edge-by-edge toward the screen edges, which would squash the
+    // shape and read as a wobble rather than a rebound.
+    if (p < 0f) {
+        val scale = (1f + p).coerceAtLeast(0.05f)
+        val halfWidth = start.width * scale / 2f
+        val halfHeight = start.height * scale / 2f
         return MorphHole(
             Rect(
-                lerp(start.left, 0f, p),
-                lerp(start.top, 0f, p),
-                lerp(start.right, width, p),
-                lerp(start.bottom, height, p),
+                start.center.x - halfWidth,
+                start.center.y - halfHeight,
+                start.center.x + halfWidth,
+                start.center.y + halfHeight,
             ),
-            if (screenRadius > 0f) {
-                lerp(startRadius, screenRadius, p)
-            } else {
-                startRadius * (1f - p)
-            },
+            startRadius * scale,
         )
     }
 
-    // A tile stretches from the first frame.
+    // 卡片与 Tile 走同一套一镜到底几何：顶边先行上扫、底边拖后
+    // （[MorphTileFootPower]），窗口从卡片出发向上扩展，表面列填充铺满。
+    // 两者共用一个分支——卡片只比 Tile 大，动法完全一致。
     //
     // Every edge leaves on the spring's own progress — the head and both sides
     // together, the foot a touch behind ([MorphTileFootPower]) — so the window is
@@ -712,15 +821,128 @@ private fun morphHole(
     val run = right - left
     val scale = if (start.width > 0f) run / start.width else 1f
 
-    // The corner is the tile's own, scaled with the mask — so the very first
-    // frame is the icon's rounded square exactly — capped at the body's, which
-    // it reaches by itself once the mask is a few times the tile. Capping rather
-    // than ramping keeps the mask from ever being rounder than the artwork it is
-    // covering, which would clip the icon's corners open for a frame or two.
+    // 圆角：起点是卡片/图标自己的圆角（第一帧必须与它像素对得上），随窗口
+    // 张开一路长到机身圆角——铺满屏幕的那一帧要**正好**等于机身值，否则二级
+    // 页面四角比系统窗口更方，交接那一下会看见角跳一下。
+    //
+    // 只按宽度等比缩放是不够的：卡片本来就接近满宽，scale 从 1 只长到 1.08，
+    // 圆角永远到不了机身值（本机 84px → 105px）。所以在等比值后面接一条
+    // 向 cap 逼近的曲线，p = 1 时精确落在 cap；Tile 的缩放比大得多，等比值
+    // 早就顶到 cap，这条曲线对它几乎不出力，只是让卡片也长到机身值。
     val cap = if (screenRadius > 0f) screenRadius else startRadius * scale
-    val radius = min(startRadius * scale, cap)
+    val artRadius = min(startRadius * scale, cap)
+    val radius = artRadius +
+        (cap - artRadius) * smoothstep(MorphCornerGrowStart, MorphCornerGrowEnd, p)
 
     return MorphHole(Rect(left, top, right, bottom), radius)
+}
+
+/**
+ * 页面自己的遮罩：窗口里那块「起点的形状」。
+ *
+ * 窗口只负责它自己的四条边；页面不跟着窗口一起被拉伸。页面按窗口宽度等比
+ * 缩小（cover，取宽高比较大者）、顶边钉在窗口顶边上，所以窗口刚出现时里面
+ * 就是页面顶部与起点同比例的那一块——图标是个正方形，卡片是它自己的宽扁
+ * 矩形，比例由起点自动决定。之后窗口变大，缩放系数跟着涨，那一块等比放大，
+ * 页面越来越多地被露出来；窗口铺满屏幕时缩放回到 1，页面就是它本来的样子。
+ *
+ * 取两个比例的较大值（cover）：窗口越瘦高，等比缩小的页面在宽度上会超出
+ * 窗口，超出的部分由窗口自己裁掉——宁可裁掉两侧，也不能让窗口底部露白。
+ */
+internal data class PageMask(val scale: Float, val x: Float, val y: Float)
+
+internal fun pageMask(
+    width: Float,
+    height: Float,
+    progress: Float,
+    start: Rect,
+    startRadius: Float,
+    screenRadius: Float,
+    style: WyuMorphStyle,
+): PageMask? {
+    if (width <= 0f || height <= 0f) return null
+    // Landed: the page is simply itself. Returning a scale here would leave a
+    // one-frame seam the moment the overlay hands the screen over.
+    if (progress >= 0.9995f) return null
+    val hole = morphHole(
+        progress = progress,
+        start = start,
+        width = width,
+        height = height,
+        startRadius = startRadius,
+        screenRadius = screenRadius,
+        style = WyuMorphStyle.Tile,
+    )
+    return maskFor(hole, width, height)
+}
+
+private fun maskFor(hole: MorphHole, width: Float, height: Float): PageMask {
+    val scale = kotlin.math.max(hole.rect.width / width, hole.rect.height / height)
+        .coerceIn(0.0001f, 1f)
+    return PageMask(
+        scale = scale,
+        x = hole.rect.center.x - width * scale / 2f,
+        y = hole.rect.top,
+    )
+}
+
+/** [pageMask] for the opening that is on screen right now. Read only where a
+ *  state read is allowed to schedule a redraw (a graphics layer). */
+internal fun activePageMask(width: Float, height: Float): PageMask? {
+    val start = WyuMorphPageState.morphStartRect ?: return null
+    val progress = WyuMorphPageState.morphWindowProgress
+    val mask = pageMask(
+        width = width,
+        height = height,
+        progress = progress,
+        start = start,
+        startRadius = WyuMorphPageState.morphStartRadius,
+        screenRadius = WyuMorphPageState.morphScreenRadius,
+        style = WyuMorphPageState.morphStyle,
+    )
+    return mask
+}
+
+/** The page snapshot, drawn as the page itself would be under [mask].
+ *
+ *  [alpha] exists for the hand-over at the end of a close: the window holds one
+ *  copy of the page and, once it is down to the card, hands it to the card's own
+ *  filling. Both at full strength at once is two different pictures inside one
+ *  window — the "mask jumped and slid" the eye reads as a misaligned overlay. */
+private fun DrawScope.drawPageInMask(
+    image: ImageBitmap,
+    mask: PageMask?,
+    alpha: Float = 1f,
+    /** The mask the page was wearing in the frame this snapshot was recorded.
+     *
+     *  The snapshot is recorded through the NavHost, which draws the page
+     *  *inside* its own mask — so the shrink and the offset are already baked
+     *  into the pixels. Applying the current mask on top scales it a second
+     *  time: the window holds a doubly shrunk page that covers only part of
+     *  itself, and the earlier the opening is interrupted (the smaller the
+     *  window, the smaller that first shrink) the more violent the jump looks.
+     *  That is exactly the "mask suddenly shrinks and slides" on a reverse.
+     *
+     *  Only the difference between the two masks is applied here, so the
+     *  snapshot leaves the page's geometry alone and simply rides the window.
+     *  A capture taken with no mask (a normal close) passes `null` and gets the
+     *  plain mask back. */
+    capture: PageMask? = null,
+) {
+    if (alpha <= 0.001f) return
+    if (mask == null) {
+        drawImageStretched(image, alpha)
+        return
+    }
+    // capture = A·p + a, target = B·p + b  =>  q -> (B/A)(q - a) + b
+    val baked = capture ?: PageMask(1f, 0f, 0f)
+    val k = if (baked.scale > 0.0001f) mask.scale / baked.scale else mask.scale
+    withTransform({
+        translate(mask.x - k * baked.x, mask.y - k * baked.y)
+        scale(k, k, pivot = Offset.Zero)
+    }) {
+        drawImageStretched(image, alpha)
+    }
 }
 
 /**
@@ -851,7 +1073,7 @@ fun MorphBackdropDriver() {
     }
 }
 
-private const val MorphRetargetMaxSpeed = 3f * WyuMotionSpeed
+private val MorphRetargetMaxSpeed: Float get() = 3f * WyuMotionSpeed
 
 /** Upper bound on [MorphBackdropState.awaitAtRest]. The wallpaper needs about
  *  a second on its own; the margin covers a slow frame clock, and a new window
@@ -986,18 +1208,24 @@ private fun DrawScope.drawMorphBackdropContent(
 }
 
 /**
- * From here on the window is visually the live page: the card snapshot
- * ([CardWindowFadeEnd]) and the tile surface ([MorphCardFillFadeEnd]) are both
- * gone, and the hole already covers most of the screen.
+ * From here on the window is visually the live page: the artwork and the foot
+ * band ([MorphCardContentFadeEnd] / [MorphCardFootFadeEnd]) are gone, and the
+ * hole already covers most of the screen.
  *
  * A critically damped spring crawls through its last ~15% for a few hundred
  * milliseconds before it reaches the visibility threshold, and keeping the
  * full-screen press blocker until [CardMorphOverlay] detaches made every tap
  * inside the container feel dead for that whole tail. Handing hit-testing over
- * at this point lets buttons, drags and scrolls answer while the spring is
- * still finishing; the animation itself is untouched.
+ * lets buttons, drags and scrolls answer while the spring is still finishing;
+ * the animation itself is untouched.
+ *
+ * It has to wait until the page's mask ([pageMask]) is all but home, though.
+ * The mask scales the page about its own top-left for the whole opening, while
+ * hit-testing keeps using the unscaled layout — a press at 0.85 would land
+ * roughly a tenth of the screen away from what the user is pointing at. By
+ * 0.985 the scale differs from 1 by about a percent, which is under a finger.
  */
-private const val MorphInteractiveFrom = 0.85f
+private const val MorphInteractiveFrom = 0.985f
 
 /**
  * Opens the card into the page: the card preview stretches with the growing
@@ -1005,12 +1233,18 @@ private const val MorphInteractiveFrom = 0.85f
  * home backdrop recedes, blurs and finally hands over to the page.
  */
 @Composable
-fun CardMorphOverlay(
+internal fun CardMorphOverlay(
     snapshot: SharedCardSnapshot,
     home: SharedHomeLayers,
     page: Bitmap?,
+    /** The mask baked into [page]'s pixels, recorded on the same frame as it.
+     *  Compensating with anything else puts the page in the wrong place. */
+    pageMask: PageMask?,
     cancelRequested: Boolean,
     style: WyuMorphStyle,
+    /** Where the window is heading; the page mask only wears the page whose
+     *  route matches, so the rest of the stack keeps its own geometry. */
+    route: String,
     modifier: Modifier = Modifier,
     /** A morph started by interrupting another one must not pull the page
      *  down and shrink it a second time. The page is already at rest. */
@@ -1031,7 +1265,13 @@ fun CardMorphOverlay(
     }
     // Survives effect restarts, so a reversal never re-runs the navigation step.
     val started = remember(snapshot, home) { booleanArrayOf(false) }
-    val cardImage = remember(snapshot) { snapshot.bitmap.asImageBitmap() }
+    // 圆角外补成该行边缘色：窗口圆角长过起点图时，那一圈也要有取色。
+    val filledCard = remember(snapshot) { filledCardFor(snapshot.bitmap) }
+    val cardImage = remember(snapshot, filledCard) {
+        (filledCard ?: snapshot.bitmap).asImageBitmap()
+    }
+    // 卡片底部填充的采样源：快照最底部那一行（整行，含圆角边缘色），见 [footRow]。
+    val footStrip = remember(snapshot, filledCard) { footRow(filledCard ?: snapshot.bitmap) }
     val wallpaperImage = remember(home.wallpaper) { home.wallpaper.asImageBitmap() }
     val contentImage = remember(home.content) { home.content.asImageBitmap() }
     val pageImage = remember(page) { page?.asImageBitmap() }
@@ -1041,9 +1281,8 @@ fun CardMorphOverlay(
     // reverse animation has landed it must no longer swallow touches, so the
     // home is usable on the very next frame even while the overlay is fading out.
     var landed by remember(snapshot) { mutableStateOf(false) }
-    // The landed window dissolves into the live home so the source element's
-    // shadow eases in — see [MorphHandOffFadeMillis].
-    val handOffAlpha = remember(snapshot) { Animatable(1f) }
+    // 交回源槽之后窗口不再绘制：live 元素已经在同一块位置上了，再画一份快照
+    // 就是重影（原因见 [MorphArtworkReturnAlpha] 上方的说明）。
     var handingOff by remember(snapshot) { mutableStateOf(false) }
     // Latched once the open window has become the live page. Written from the
     // spring's progress callback, so it costs exactly one recomposition (not
@@ -1056,6 +1295,33 @@ fun CardMorphOverlay(
         if (ended[0]) return
         ended[0] = true
         onCancelled()
+    }
+    // The page has to know where the window is growing from *before* the first
+    // frame it is drawn in, otherwise it would sit at full size for one frame
+    // and visibly snap into its mask. Side effects run after composition and
+    // before draw, which is exactly the window needed. Clearing on dispose puts
+    // the page back to 1:1 the moment this overlay leaves, even on a preempt.
+    // Ownership is a window token, not the input epoch: a stray touch during
+    // this window's reverse must not silently take the mask away from it (that
+    // froze the mask on the leaving page and stacked it on the parallel close).
+    // A newer window claims the token on creation, and a preempt releases it
+    // outright, so an interrupted window can neither keep steering the mask nor
+    // clear the one its successor just published.
+    val windowToken = remember(snapshot) { WyuMorphPageState.claimWindow() }
+    SideEffect {
+        if (!WyuMorphPageState.ownsWindow(windowToken)) return@SideEffect
+        WyuMorphPageState.morphStartRect = start
+        WyuMorphPageState.morphStartRadius = snapshot.radiusPx
+        WyuMorphPageState.morphScreenRadius = screenRadius
+        WyuMorphPageState.morphStyle = style
+        WyuMorphPageState.morphRoute = route
+        // The window's own progress, published with the same breath as the
+        // rect it belongs to: a new window must never be drawn over the old
+        // one's leftover progress for even a frame.
+        WyuMorphPageState.morphWindowProgress = expand.value
+    }
+    DisposableEffect(snapshot) {
+        onDispose { WyuMorphPageState.dropWindow(windowToken) }
     }
     // The reverse animation is not modal: home is live under it and its bottom
     // bar can be used from the frame BACK lands. A tab switch started there
@@ -1090,17 +1356,18 @@ fun CardMorphOverlay(
             withFrameNanos { }
             onCovered()
         }
-        // A card leaves the page alone — it has always been a still target that
-        // the window merely reveals, so its pipeline keeps it at rest.
-        //
-        // A tile does the opposite, and that is what the reference clip shows:
-        // the page underneath settles *with* the morph. It starts a few percent
-        // small and a little low, then arrives as the window does, so what is
-        // being revealed is a page that is still coming to rest rather than a
-        // frozen sheet. Only the values in [WyuMorphPageState] are used, so the
-        // page keeps its own geometry the whole time.
-        WyuMorphPageState.morphWindowProgress = expand.value
-        applyContent(if (style == WyuMorphStyle.Tile && !suppressPageSettle) 0f else 1f)
+        // The page itself does not settle on the way in any more. Its mask
+        // pins the top edge to the window's top edge ([pageMask]), and a page
+        // that also rode a few dp low would show a strip of nothing along the
+        // top of an otherwise full-bleed window. The whole move belongs to the
+        // window and to the square inside it; the page underneath it is still.
+        // Owned by this window's token only: an interrupted window's reverse
+        // (whose tail ring rides progress below 0, which pageMask pins to the
+        // start rect) must never drive the mask a newer window re-pointed.
+        if (WyuMorphPageState.ownsWindow(windowToken)) {
+            WyuMorphPageState.morphWindowProgress = expand.value
+        }
+        applyContent(1f)
         if (cancelRequested) {
             // BACK has started the interrupt. From this exact frame the opening
             // is no longer modal: home is live in the NavHost and its cards
@@ -1115,7 +1382,11 @@ fun CardMorphOverlay(
             applyContent(1f)
             coroutineScope {
                 launch {
-                    expand.animateExit(0f) { WyuMorphPageState.morphWindowProgress = it }
+                    expand.animateExit(0f) {
+                        if (WyuMorphPageState.ownsWindow(windowToken)) {
+                            WyuMorphPageState.morphWindowProgress = it
+                        }
+                    }
                 }
                 // Keep the window up until the backdrop is home: otherwise the
                 // last pulled-in frame would be replaced by the sharp live home
@@ -1125,23 +1396,22 @@ fun CardMorphOverlay(
                 launch { MorphBackdropState.awaitAtRest() }
             }
             landed = true
-            // The reverse has landed on the source element, so every layer is
-            // already the live home except its shadow. Hand the slot back and
-            // dissolve the window instead of cutting it away.
+            // 反向已经落回源元素：源槽当场交回 live，窗口从这一帧起停画，
+            // 所以不存在"快照与 live 各画一次"的重叠帧。
             onHandedOff()
             handingOff = true
-            handOffAlpha.animateTo(0f, tween(MorphHandOffFadeMillis))
             endOnce()
         } else {
             MorphBackdropState.open()
-            expand.animateOpen(1f) { settled ->
-                WyuMorphPageState.morphWindowProgress = settled
-                if (style == WyuMorphStyle.Tile) applyContent(settled)
+                expand.animateOpen(1f) { settled ->
+                    if (WyuMorphPageState.ownsWindow(windowToken)) {
+                        WyuMorphPageState.morphWindowProgress = settled
+                    }
                 // The window is the live page now: stop swallowing presses
                 // inside the container while the spring finishes its tail.
                 if (!interactive && settled >= MorphInteractiveFrom) interactive = true
             }
-            if (style == WyuMorphStyle.Tile) applyContent(1f)
+            applyContent(1f)
             onFinished()
         }
     }
@@ -1153,11 +1423,10 @@ fun CardMorphOverlay(
             // A window standing down for a tab switch fades out as one piece:
             // the home capture, the scrim and the page still shrinking back into
             // the card. Nothing of the page being left may remain over the page
-            // that is sliding in. The landed window's hand-off dissolve uses
-            // the same layer.
+            // that is sliding in.
             .then(
-                if (yieldAlpha < 1f || handingOff) {
-                    Modifier.graphicsLayer { alpha = yieldAlpha * handOffAlpha.value }
+                if (yieldAlpha < 1f) {
+                    Modifier.graphicsLayer { alpha = yieldAlpha }
                 } else {
                     Modifier
                 },
@@ -1187,6 +1456,9 @@ fun CardMorphOverlay(
             Modifier
                 .fillMaxSize()
                 .drawWithContent {
+                    // The close spring is underdamped, so the reversal rides
+                    // past the card and is pulled back through it: allow the
+                    // hole to extrapolate below the card instead of clamping.
                     val hole = morphHole(
                         progress = expand.value,
                         start = start,
@@ -1195,6 +1467,7 @@ fun CardMorphOverlay(
                         startRadius = snapshot.radiusPx,
                         screenRadius = screenRadius,
                         style = style,
+                        allowOvershoot = true,
                     )
                     clipPath(squirclePath(hole.rect, hole.radius), ClipOp.Difference) {
                         this@drawWithContent.drawContent()
@@ -1214,6 +1487,12 @@ fun CardMorphOverlay(
             )
         }
         Canvas(Modifier.fillMaxSize()) {
+            // 落地那帧源槽已经交回 live 元素（图标/卡片）。窗口里若再画一遍
+            // 快照，两份内容就叠在同一块位置上：快照没有卡片自己的投影，边缘
+            // 也差着抗锯齿的像素，淡出过程中就是一眼可见的重影。所以交回之后
+            // 窗口整段停画，让 live 元素自己从窗口里露出来；外面那层 home
+            // 捕获照常淡出，阴影就跟着它一起渐显。
+            if (handingOff) return@Canvas
             val progress = expand.value
             val hole = morphHole(
                 progress = progress,
@@ -1223,6 +1502,7 @@ fun CardMorphOverlay(
                 startRadius = snapshot.radiusPx,
                 screenRadius = screenRadius,
                 style = style,
+                allowOvershoot = true,
             )
             val holePath = squirclePath(hole.rect, hole.radius)
 
@@ -1241,61 +1521,103 @@ fun CardMorphOverlay(
             // window shrinks, never defocused. Nothing inside the container is
             // ever blurred on the way out — an exit is the page being pulled back
             // into the icon, not a sheet of frosted glass lifting off the home.
+            //
+            // 所有淡入淡出只读**窗口的几何进度**，不读方向：打开、被打断、
+            // 退回三种情形共用同一组按 progress 取的曲线——窗口长到哪儿，那
+            // 几层就是那个透明度。
+            //
+            // 以前反转方向读的是"退出"那套按 fraction（时间）取的曲线：同一个
+            // 窗口位置，两个方向上对应两个完全不同的 alpha。一次打断，图形/
+            // 表面就从 0 直接跳到接近满值（窗口还很大时整块变成图标色）——
+            // 屏幕上就是"打断初期闪一下图标和卡片遮罩"。读 progress 之后，
+            // 打断那一帧 alpha 天然连续，窗口里没有任何一层会跳变。
+            val artworkAlpha = morphArtworkAlpha(progress)
+            val surfaceAlpha = morphSurfaceAlpha(progress)
+            // 窗口里永远只有**页面**是不透明的主体，起点图按自己的时钟叠在它
+            // 上面淡出/淡入。这一条对打开、被打断、退回三种情形是同一个式子：
+            //
+            //     合成 = art * a + page * (1 - a)
+            //
+            // page 恒为 1，所以合成里没有 `bg * a * (1-a)` 那一项 —— 底下是
+            // live 卡片还是壁纸都透不出来，也就不会"提前显形"。
+            //
+            // 不能反过来（起点图不透明垫底、页面按 (1-a) 淡出）：窗口在大尺寸
+            // 时图形时钟本来就接近 0，强制不透明等于把整块图标色铺满大窗口，
+            // 打断的第一帧就是"闪一下卡片/图标遮罩"。
+            //
+            // 反转方向（BACK 打断打开）里 live page 很快会被 pop，页面由快照补上，
+            // 它同样是不透明垫底。
+            //
+            // 快照还没到手时**不要**改画起点图来填窗口：窗口那时的几何进度往往
+            // 还很小，图形时钟接近 0，强制不透明等于把整块图标/卡片色铺满大窗
+            // 口，第一帧就是"闪一下遮罩"。此处保持与打开完全一致的画法——窗口
+            // 几乎空心，透出的是还在原位的 live page（那时还没有 pop），所以屏
+            // 幕上没有任何变化；快照一到就接手。
+            val layerArtwork = artworkAlpha
+            val layerFoot = morphCardFootAlpha(progress)
+            val layerSurface = surfaceAlpha
             if (pageImage != null && cancelRequested) {
-                // BACK now pops the destination immediately so home can be
-                // tapped during the reverse. The window therefore cannot show
-                // the live page through the hole any more: it is painted from
-                // the snapshot at full opacity from the first frame onward,
-                // otherwise home would flash through the shrinking window.
+                // 页面先画、且恒为 1：从第一帧起窗口就是满的，任何方向的交叉
+                // 都只在它上面发生。mask 与 live page 前一帧戴的完全相同，所以
+                // 从 live page 交到快照这一帧看不出接缝。
                 clipPath(holePath) {
-                    drawImageStretched(pageImage)
+                    drawPageInMask(
+                        pageImage,
+                        maskFor(hole, size.width, size.height),
+                        1f,
+                        pageMask,
+                    )
                 }
             }
-
-            when (style) {
-                // The card is one picture that grows: it holds, then dissolves
-                // into the page behind it. See the frozen block above.
-                WyuMorphStyle.Card -> {
-                    val cardAlpha =
-                        1f - smoothstep(CardWindowFadeStart, CardWindowFadeEnd, progress)
-                    clipPath(holePath) {
-                        drawCardWindow(cardImage, hole, cardAlpha)
+            if (hole.rect.width > 0f && hole.rect.height > 0f) {
+                when (style) {
+                    // 卡片：图形骑头部 + 底行拉伸，同一时钟收在 0.28。
+                    WyuMorphStyle.Card -> {
+                        if (layerArtwork > 0.001f || layerFoot > 0.001f) {
+                            clipPath(holePath) {
+                                val content = tileContentRect(hole.rect, cardImage)
+                                if (layerArtwork > 0.001f) {
+                                    drawImageIntoRect(cardImage, content, layerArtwork)
+                                }
+                                val footTop = content.bottom
+                                if (layerFoot > 0.001f && footStrip != null &&
+                                    hole.rect.bottom - footTop > 0.5f
+                                ) {
+                                    drawFoot(
+                                        footStrip,
+                                        Rect(
+                                            hole.rect.left,
+                                            footTop,
+                                            hole.rect.right,
+                                            hole.rect.bottom,
+                                        ),
+                                        layerFoot,
+                                    )
+                                }
+                            }
+                        }
                     }
-                }
 
-                // The tile becomes the window the way iOS 11 does it: its
-                // *surface* fills the hole, its content sits on the hole's head
-                // at its natural aspect and only the surface outlives the
-                // content. Nothing printed on the tile is stretched by the
-                // window's changing aspect — not even on the first frame, since
-                // at progress 0 the hole *is* the tile and the natural rect
-                // covers it exactly.
-                WyuMorphStyle.Tile -> {
-                    val fillAlpha = morphSurfaceAlpha(progress)
-                    if (fillAlpha > 0.001f &&
-                        hole.rect.width > 0f &&
-                        hole.rect.height > 0f
-                    ) {
-                        clipPath(holePath) {
-                            drawCardSurface(cardImage, hole.rect, fillAlpha)
-                            val contentAlpha = fillAlpha * morphArtworkAlpha(progress)
-                            if (contentAlpha > 0.001f) {
-                                drawImageIntoRect(
-                                    cardImage,
-                                    tileContentRect(hole.rect, cardImage),
-                                    contentAlpha,
-                                )
+                    // 图标：恢复合流以前那套——表面列铺满窗口，字形按自己的
+                    // 比例骑在头部；表面 0.60 才消失，比图形晚一步。
+                    WyuMorphStyle.Tile -> {
+                        if (layerSurface > 0.001f) {
+                            clipPath(holePath) {
+                                drawCardSurface(cardImage, hole.rect, layerSurface)
+                                val contentAlpha = layerSurface * layerArtwork
+                                if (contentAlpha > 0.001f) {
+                                    drawImageIntoRect(
+                                        cardImage,
+                                        tileContentRect(hole.rect, cardImage),
+                                        contentAlpha,
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        FlightTitle(
-            snapshot = snapshot,
-            progress = { expand.value },
-            forward = true,
-        )
     }
 }
 
@@ -1312,9 +1634,11 @@ fun CardMorphOverlay(
  * has to be opaque from the first frame on.
  */
 @Composable
-fun CardReturnOverlay(
+internal fun CardReturnOverlay(
     snapshot: SharedCardSnapshot,
     page: Bitmap?,
+    /** The mask baked into [page]'s pixels; see [CardMorphOverlay]. */
+    pageMask: PageMask?,
     home: SharedHomeLayers?,
     reopenRequested: Boolean,
     style: WyuMorphStyle,
@@ -1329,9 +1653,6 @@ fun CardReturnOverlay(
     retiring: Boolean = false,
     /** Window progress to resume from when taking over an interrupted open. */
     initialFraction: Float = 0f,
-    titleStartBounds: Rect? = null,
-    titleStartFontPx: Float = 0f,
-    titleStartLinePx: Float = 0f,
     modifier: Modifier = Modifier,
     /** A parallel (retiring) close normally paints no backdrop, because the
      *  new window owns the screen. During the two layout frames between the
@@ -1360,21 +1681,23 @@ fun CardReturnOverlay(
             WyuMorphPageState.contentProgress = value
         }
     }
-    val cardImage = remember(snapshot) { snapshot.bitmap.asImageBitmap() }
+    val filledCard = remember(snapshot) { filledCardFor(snapshot.bitmap) }
+    val cardImage = remember(snapshot, filledCard) {
+        (filledCard ?: snapshot.bitmap).asImageBitmap()
+    }
+    // 与打开共用同一条底行采样（细节见 [footRow]）。
+    val footStrip = remember(snapshot, filledCard) { footRow(filledCard ?: snapshot.bitmap) }
     val wallpaperImage = remember(home?.wallpaper) { home?.wallpaper?.asImageBitmap() }
     val contentImage = remember(home?.content) { home?.content?.asImageBitmap() }
     val pageImage = remember(page) { page?.asImageBitmap() }
     val target = rememberStartBounds(snapshot)
     val screenRadius = rememberScreenCornerRadiusPx()
     val density = LocalDensity.current
-    val liftPx = with(density) { WyuMorphPageState.ContentLift.toPx() }
     // Once the window has landed the overlay only waits for the page swap.
     // It must stop intercepting touches right then: the home behind it is the
     // real page and has to respond immediately, not after the overlay is gone.
     var landed by remember(snapshot) { mutableStateOf(false) }
-    // The landed window dissolves into the live home so the card's shadow eases
-    // in — see [MorphHandOffFadeMillis].
-    val handOffAlpha = remember(snapshot) { Animatable(1f) }
+    // 交回源槽之后窗口不再绘制，避免快照与 live 卡片叠成重影。
     var handingOff by remember(snapshot) { mutableStateOf(false) }
     // Once a new container has taken the screen this window is background for
     // good. Its move may still be playing when the new opening lands, and it
@@ -1422,7 +1745,9 @@ fun CardReturnOverlay(
             if (!retiring) MorphBackdropState.close()
             coroutineScope {
                 launch {
-                    raw.animateExit(1f) { applyContent(1f - it) }
+                    // Underdamped: the window carries its momentum a little
+                    // past the card and the spring pulls it back through it.
+                    raw.animateExit(1f) { applyContent((1f - it).coerceIn(0f, 1f)) }
                 }
                 // Hold the window until the backdrop is home, so the swap
                 // happens under pixels that look unchanged.
@@ -1431,13 +1756,11 @@ fun CardReturnOverlay(
             applyContent(1f)
             landed = true
             if (!retiring) {
-                // Every layer on screen now matches the live home — except the
-                // card's drop shadow, which lives outside the recorded pixels.
-                // Hand the slot back, then dissolve the still-identical overlay
-                // so the shadow eases in instead of popping with the cut.
+                // 源槽交回 live，同一帧窗口停画：窗口里露出的是 live 元素本身，
+                // 窗口外是同一画面的 home 捕获，overlay 下一帧直接卸掉。
+                // （不再有落地后的淡出——那段透明过渡里快照与 live 会叠在一起。）
                 onHandedOff()
                 handingOff = true
-                handOffAlpha.animateTo(0f, tween(MorphHandOffFadeMillis))
             }
             // The window has landed, the backdrop is exactly home, so the swap
             // happens under pixels that look unchanged. When retiring, the host
@@ -1476,11 +1799,10 @@ fun CardReturnOverlay(
             .fillMaxSize()
             .then(modifier)
             // Faded as one piece, so nothing of the leaving page is left over the
-            // one that is sliding in. The landed window's hand-off dissolve uses
-            // the same layer.
+            // one that is sliding in.
             .then(
-                if (yieldAlpha < 1f || handingOff) {
-                    Modifier.graphicsLayer { alpha = yieldAlpha * handOffAlpha.value }
+                if (yieldAlpha < 1f) {
+                    Modifier.graphicsLayer { alpha = yieldAlpha }
                 } else {
                     Modifier
                 },
@@ -1510,20 +1832,19 @@ fun CardReturnOverlay(
                 Modifier
                     .fillMaxSize()
                     .drawWithContent {
-                        // The cut-out follows the window's landing rebound frame
-                        // for frame: if it kept the un-rebounded rect, the dip
-                        // would leave a ring that the backdrop no longer covers.
-                        val hole = landedWindow(
-                            morphHole(
-                                progress = 1f - raw.value,
-                                start = target,
-                                width = size.width,
-                                height = size.height,
-                                startRadius = snapshot.radiusPx,
-                                screenRadius = screenRadius,
-                                style = style,
-                            ),
-                            fraction = raw.value,
+                        // The cut-out follows the window's overshoot frame for
+                        // frame: if it kept the un-overshot rect, the dip past
+                        // the card would leave a ring that the backdrop no
+                        // longer covers.
+                        val hole = morphHole(
+                            progress = 1f - raw.value,
+                            start = target,
+                            width = size.width,
+                            height = size.height,
+                            startRadius = snapshot.radiusPx,
+                            screenRadius = screenRadius,
+                            style = style,
+                            allowOvershoot = true,
                         )
                         clipPath(squirclePath(hole.rect, hole.radius), ClipOp.Difference) {
                             this@drawWithContent.drawContent()
@@ -1557,103 +1878,113 @@ fun CardReturnOverlay(
             // Sticky: once it has been covered it never comes back, even if its
             // own move outlives the new container's opening.
             if (retiring && (everCovered || newMorphOnScreen)) return@Canvas
+            // 落地后源槽交回 live 卡片，窗口这一帧起停画：否则快照卡片会和
+            // 同一位置的 live 卡片重合，淡出（手递手的那 100ms）期间就是重影。
+            if (handingOff) return@Canvas
             val pageBitmap = pageImage ?: return@Canvas
             val fraction = raw.value
+            // 窗口的几何进度 —— 与打开方向同一个量，所有图层都只读它。
+            val progress = 1f - fraction
             // The window stays sharp and fully opaque for the whole move: a
             // leftover layer is an animation that is still being played, not a
             // sheet dissolving into the background. It is removed the frame it
             // has landed on the card, which is the frame it matches the home
             // card pixel for pixel, so the hand-over has nothing to show.
             // Same single curve as opening, so close mirrors open exactly —
-            // plus the landing rebound, which only exists on the way home.
-            val hole = landedWindow(
-                morphHole(
-                    progress = 1f - fraction,
-                    start = target,
-                    width = size.width,
-                    height = size.height,
-                    startRadius = snapshot.radiusPx,
-                    screenRadius = screenRadius,
-                    style = style,
-                ),
-                fraction = fraction,
+            // with the difference that the close spring is underdamped, so the
+            // window rides past the card and is pulled back through it.
+            val hole = morphHole(
+                progress = progress,
+                start = target,
+                width = size.width,
+                height = size.height,
+                startRadius = snapshot.radiusPx,
+                screenRadius = screenRadius,
+                style = style,
+                allowOvershoot = true,
             )
             val holePath = squirclePath(hole.rect, hole.radius)
 
             // Mirrors the open: the scrim belongs to the home capture and lifts
             // only as the capture itself leaves, never before.
-            val dim = MorphBackdropDim * (1f - fraction)
+            val dim = MorphBackdropDim * progress
             if (!retiring && dim > 0f) {
                 clipPath(holePath, ClipOp.Difference) {
                     drawRect(Color.Black.copy(alpha = dim))
                 }
             }
 
-            // The window is filled by the page snapshot, never by the live page,
-            // so home never shows through — and it is drawn *sharp*: no defocus,
-            // no blur under the mask at any point of the close. A blur inside the
-            // container would make the window read as a sheet of frosted glass
-            // sitting on the home, while the close is meant to read as the page
-            // itself being pulled back into the icon. The only motion inside the
-            // window is the sink and shrink below.
-            val contentScale = 1f - WyuMorphPageState.ContentShrink * fraction
-            clipPath(holePath) {
-                withTransform({
-                    translate(0f, liftPx * fraction)
-                    scale(contentScale, contentScale, pivot = center)
-                }) {
-                    drawImageStretched(pageBitmap)
-                }
+            // The window stays sharp and fully opaque for the whole move: it is
+            // the page being pulled back into the icon, not a sheet dissolving
+            // into the home, so nothing behind it may ever show through.
+            // The page condenses back the way it came: under the same mask it
+            // wore while opening, so the window really is the same shape
+            // shrinking rather than a stretched copy of the page.
+            //
+            // 退出时透明度只允许出现在**页面**这一层上，而且它是最上面一层：
+            // 起点图（卡片图形 / 图标表面）先整块不透明地画满窗口，页面盖在
+            // 它上面淡出。这样任何一帧的合成都是「不透明的起点图 + 一层正在
+            // 变淡的页面」，透不出窗口底下的东西。
+            //
+            // 反过来的画法（页面先淡出、图形再淡入，两块各占一半 alpha）会在
+            // 窗口缩到卡片原位置那几帧里同时露出"半透明的页面"和"半透明的
+            // 卡片"——卡片在原位置提前显形，和还没散完的页面叠在同一块地方，
+            // 读起来就是重影。所以图形这一层不能带 alpha 骑在页面上。
+            val cardAlpha = 1f
+            // 与打开（及打断反转）共用同一组按窗口几何进度取的曲线，所以
+            // "窗口多大就画什么"在两个方向上是同一套判定，从任何一帧接过来
+            // 都不会跳变。
+            val artworkAlpha = morphArtworkAlpha(progress)
+            val surfaceAlpha = morphSurfaceAlpha(progress)
+            // 页面的淡出读的是图形"本该淡入"的那个时钟：图形整块不透明地待在
+            // 底下不动，页面在同一段里散掉，散完露出来的就是它自己。
+            val pageAlpha = when (style) {
+                WyuMorphStyle.Tile -> (1f - surfaceAlpha).coerceIn(0f, 1f)
+                WyuMorphStyle.Card -> (1f - artworkAlpha).coerceIn(0f, 1f)
             }
-
-            when (style) {
-                // Card pipeline, unchanged from before the tile work: the card
-                // condenses out of the page, one picture over the whole hole.
-                WyuMorphStyle.Card -> {
-                    val cardAlpha = smoothstep(
-                        CardWindowReturnFadeStart,
-                        CardWindowReturnFadeEnd,
-                        fraction,
-                    )
-                    if (cardAlpha > 0.001f) {
+            if (hole.rect.width > 0f && hole.rect.height > 0f) {
+                when (style) {
+                    // 卡片：图形骑窗口头部 + 底行向下延伸，都按不透明画满。
+                    WyuMorphStyle.Card -> {
                         clipPath(holePath) {
-                            drawCardWindow(cardImage, hole, cardAlpha)
+                            val content = tileContentRect(hole.rect, cardImage)
+                            drawImageIntoRect(cardImage, content, cardAlpha)
+                            val footTop = content.bottom
+                            if (footStrip != null && hole.rect.bottom - footTop > 0.5f) {
+                                drawFoot(
+                                    footStrip,
+                                    Rect(hole.rect.left, footTop, hole.rect.right, hole.rect.bottom),
+                                    cardAlpha,
+                                )
+                            }
                         }
                     }
-                }
 
-                // Mirror of the opening: the tile's surface refills the window
-                // while the page snapshot sinks away, and the content comes back
-                // on the window's head, shrinking proportionally until it lands
-                // on the tile's own rect — so the hand-over is the tile itself,
-                // never a stretched one.
-                WyuMorphStyle.Tile -> {
-                    val fillAlpha = morphSurfaceReturnAlpha(fraction)
-                    if (fillAlpha > 0.001f) {
+                    // 图标：表面列铺满窗口（不透明），字形在页面散完之后按自己
+                    // 的比例浮上来——那时页面 alpha 已经是 0，不会再叠两层。
+                    WyuMorphStyle.Tile -> {
                         clipPath(holePath) {
-                            drawCardSurface(cardImage, hole.rect, fillAlpha)
-                            val contentAlpha = fillAlpha * morphArtworkReturnAlpha(fraction)
-                            if (contentAlpha > 0.001f) {
+                            drawCardSurface(cardImage, hole.rect, cardAlpha)
+                            if (artworkAlpha > 0.001f) {
                                 drawImageIntoRect(
                                     cardImage,
                                     tileContentRect(hole.rect, cardImage),
-                                    contentAlpha,
+                                    artworkAlpha,
                                 )
                             }
                         }
                     }
                 }
             }
-        }
-        if (!retiring) {
-            FlightTitle(
-                snapshot = snapshot,
-                progress = { raw.value },
-                forward = false,
-                returnStartBounds = titleStartBounds,
-                returnStartFontPx = titleStartFontPx,
-                returnStartLinePx = titleStartLinePx,
-            )
+            // 页面最后画：整段退出里唯一会变透明的一层。
+            clipPath(holePath) {
+                drawPageInMask(
+                    pageBitmap,
+                    maskFor(hole, size.width, size.height),
+                    pageAlpha,
+                    pageMask,
+                )
+            }
         }
         if (page != null && !landed && !retiring) {
             // Only the returning card's landing spot is intercepted: a tap
@@ -1682,88 +2013,4 @@ fun CardReturnOverlay(
             )
         }
     }
-}
-
-@Composable
-private fun FlightTitle(
-    snapshot: SharedCardSnapshot,
-    progress: () -> Float,
-    forward: Boolean,
-    returnStartBounds: Rect? = null,
-    returnStartFontPx: Float = 0f,
-    returnStartLinePx: Float = 0f,
-) {
-    val title = snapshot.title ?: return
-    val rawTitleBounds = snapshot.titleBounds ?: return
-    val location = rememberViewLocation()
-    val density = LocalDensity.current
-    val surfaceTop = with(density) { rememberWyuStatusBarTopInset().toPx() }
-    val startBounds = remember(rawTitleBounds) {
-        Rect(
-            rawTitleBounds.left.toFloat() - location[0],
-            rawTitleBounds.top.toFloat() - location[1],
-            rawTitleBounds.right.toFloat() - location[0],
-            rawTitleBounds.bottom.toFloat() - location[1],
-        )
-    }
-    // Pages that keep the bar collapsed publish where their title really is;
-    // flying into the empty large-title slot would land in nothing.
-    val collapsedTarget = WyuMorphPageState.collapsedTitleBounds
-    val targetBounds = remember(density, surfaceTop, collapsedTarget) {
-        collapsedTarget ?: run {
-            // 没有折叠态标题的页面，落点就是展开态大标题那一行：
-            // 左边距、栏高、字号都从 WyuActionBar 的同一套常量取，改一处就行。
-            val left = with(density) { WyuLargeTitlePadding.toPx() }
-            val top = surfaceTop + with(density) { WyuCollapsedBarHeight.toPx() }
-            Rect(left, top, left, top)
-        }
-    }
-    val startFontPx = snapshot.titleFontSizePx.takeIf { it > 0f }
-        ?: with(density) { 22.sp.toPx() }
-    val startLinePx = snapshot.titleLineHeightPx.takeIf { it > 0f }
-        ?: startFontPx * 1.25f
-    val targetFontPx = if (collapsedTarget != null) {
-        WyuMorphPageState.collapsedTitleFontPx.takeIf { it > 0f }
-            ?: with(density) { 18.sp.toPx() }
-    } else {
-        with(density) { WyuLargeTitleFontSize.toPx() }
-    }
-    val targetLinePx = if (collapsedTarget != null) {
-        WyuMorphPageState.collapsedTitleLinePx.takeIf { it > 0f }
-            ?: with(density) { 22.sp.toPx() }
-    } else {
-        with(density) { WyuLargeTitleLineHeight.toPx() }
-    }
-
-    val progressValue = progress()
-    // The title rides the same eased progress as the container, so it lands with it.
-    val fraction = progressValue
-    val from = if (forward) startBounds else (returnStartBounds ?: targetBounds)
-    val to = if (forward) targetBounds else startBounds
-    val fromFont = if (forward) startFontPx else (returnStartFontPx.takeIf { it > 0f } ?: targetFontPx)
-    val toFont = if (forward) targetFontPx else startFontPx
-    val fromLine = if (forward) startLinePx else (returnStartLinePx.takeIf { it > 0f } ?: targetLinePx)
-    val toLine = if (forward) targetLinePx else startLinePx
-
-    val x = lerp(from.left, to.left, fraction)
-    val y = lerp(from.top, to.top, fraction)
-    val fontPx = lerp(fromFont, toFont, fraction)
-    val linePx = lerp(fromLine, toLine, fraction)
-
-    Text(
-        text = title,
-        maxLines = 1,
-        style = TextStyle(
-            fontSize = with(density) { fontPx.toSp() },
-            lineHeight = with(density) { linePx.toSp() },
-            fontWeight = if (if (forward) fraction > 0.66f else fraction < 0.34f) {
-                FontWeight.SemiBold
-            } else {
-                FontWeight.Medium
-            },
-            letterSpacing = (if (forward) lerp(0f, -0.2f, fraction) else lerp(-0.2f, 0f, fraction)).sp,
-            color = MiuixTheme.colorScheme.onSurface,
-        ),
-        modifier = Modifier.offset { IntOffset(x.roundToInt(), y.roundToInt()) },
-    )
 }

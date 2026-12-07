@@ -89,6 +89,7 @@ import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -228,10 +229,7 @@ internal val LocalWyuDialogInputBackdrop = staticCompositionLocalOf<LayerBackdro
 /** Extra 0..1 collapse driven by overscroll drag on pages that cannot scroll. */
 internal val LocalWyuCollapseBoost = staticCompositionLocalOf<() -> Float> { { 0f } }
 
-/** True while the card morph draws the title itself, so the page must not draw it too. */
 internal object WyuMorphPageState {
-    var titleHidden by mutableStateOf(false)
-
     /** False while the open morph runs; tool data refreshes wait until it lands. */
     var morphSettled by mutableStateOf(true)
 
@@ -242,29 +240,18 @@ internal object WyuMorphPageState {
     const val ContentShrink = 0.04f
     val ContentLift = 16.dp
 
-    /** Current visible page-title geometry in window coordinates, captured by
-     *  the top bar from its current collapse fraction. Plain fields on purpose:
-     *  writing them must not trigger recomposition. The return morph reads them
-     *  so the flying title leaves from where it actually sits (collapsed or
-     *  expanded) instead of snapping to the expanded large-title spot first. */
-    var exitTitleBounds: Rect? = null
-    var exitTitleFontPx = 0f
-    var exitTitleLinePx = 0f
-
-    /** Where the bar title actually sits on pages that never show a large
-     *  title. The opening morph has no large-title slot to fly into there, so
-     *  it lands on this instead; state (not a plain field) so the flight picks
-     *  it up on the first frame the destination has laid out. */
-    var collapsedTitleBounds: Rect? by mutableStateOf(null)
-    var collapsedTitleFontPx by mutableFloatStateOf(0f)
-    var collapsedTitleLinePx by mutableFloatStateOf(0f)
-
     /** While true the page scaffold skips its own wallpaper. A morph capture
      *  sets it for exactly one frame so the NavHost records the page content on
      *  a transparent background; the window backdrop keeps painting the very
      *  same wallpaper underneath, so nothing changes on screen. Read in the
      *  draw phase only, so toggling it never recomposes. */
     var suppressPageBackground by mutableStateOf(false)
+
+    /** The mask the page wore in the frame a snapshot of it was recorded.
+     *  The snapshot comes out of the NavHost, i.e. already shrunk and moved by
+     *  that mask; whoever draws it later compensates for it instead of scaling
+     *  a second time. `null` for a capture taken with no mask on. */
+    var pageMaskAtCapture: PageMask? by mutableStateOf(null)
 
     /** True from the start of a return until 50ms after it lands. A card tap
      *  waits on it so its snapshot is never taken from the pulled-back home,
@@ -299,9 +286,27 @@ internal object WyuMorphPageState {
     var inputEpoch by mutableIntStateOf(0)
         private set
 
-    /** Plain field, written by the active window's animation each frame and
-     *  read only when a press hands the window over to a parallel close. */
-    var morphWindowProgress = 0f
+    /** The active window's own progress. State, not a plain field: the page's
+     *  mask ([pageMask]) is computed from it inside a graphics layer, and that
+     *  layer must be able to redraw without a recomposition for every frame. */
+    var morphWindowProgress by mutableFloatStateOf(0f)
+
+    /** The tile the active window grew out of, in window coordinates, plus the
+     *  two radii the mask needs. `null` means the page simply fills the screen.
+     *
+     *  The page keeps its own geometry for the whole morph; this is what lets it
+     *  work out where its own visible square sits without knowing anything
+     *  about the overlay. Written on the first frame of an opening, cleared once
+     *  it lands. */
+    var morphStartRect: Rect? by mutableStateOf(null)
+    var morphStartRadius = 0f
+    var morphScreenRadius = 0f
+    var morphStyle = WyuMorphStyle.Tile
+
+    /** The route the active window opens onto. Every page shares the same
+     *  page shell, so the mask has to know which one it belongs to — the rest
+     *  of the stack (home included) must keep drawing at 1:1 underneath. */
+    var morphRoute: String? by mutableStateOf(null)
 
     /** Non-consuming DOWN hook. The press wins instantly: it ends every wait,
      *  puts the page content back at rest and starts a new generation. It never
@@ -325,6 +330,46 @@ internal object WyuMorphPageState {
     /** Only the newest generation may write [contentProgress]. Old morphs
      *  still animate their windows in parallel, but leave the page alone. */
     fun ownsContent(epoch: Int): Boolean = inputEpoch == epoch
+
+    /** 页面遮罩（[pageMask]）的所有权令牌。
+     *
+     *  刻意与输入代数 [inputEpoch] 分开：任何一次 DOWN 都会推进代数（包括
+     *  退出动画进行中的那一下触摸），但遮罩只属于「当前那一个窗口」。用代数
+     *  当门禁时，退出中的旧窗口会在被摸一下之后**停止写进度、又不再清理**，
+     *  遮罩就冻结在旧值上——正在离场的页面戴着它，与并行收拢的旧窗口叠成
+     *  两层，露出的缝里直接透出一级页面。
+     *
+     *  窗口创建时 [claimWindow] 领走令牌（上一个持有者从此只能看不能写）；
+     *  销毁时 [dropWindow] 归还并清空；一次打断在 [invalidateWindows] 里立刻
+     *  放掉遮罩，直到新窗口在自己的 SideEffect 里把矩形与进度一起重新发布。 */
+    private var windowToken = 0
+
+    fun claimWindow(): Int {
+        windowToken++
+        return windowToken
+    }
+
+    fun ownsWindow(token: Int): Boolean = windowToken == token
+
+    /** 仍持有令牌的窗口离场：遮罩随它一起消失。 */
+    fun dropWindow(token: Int) {
+        if (windowToken != token) return
+        windowToken++
+        clearWindow()
+    }
+
+    /** 没有任何窗口在飞的那一刻调用（打断/接管）：立刻放掉遮罩，栈里正在
+     *  离场的页面不再戴着上一任窗口留下的遮罩。 */
+    fun invalidateWindows() {
+        windowToken++
+        clearWindow()
+    }
+
+    private fun clearWindow() {
+        morphStartRect = null
+        morphRoute = null
+        morphWindowProgress = 0f
+    }
 
     /** Route whose own copy is currently in flight.
      *
@@ -433,6 +478,9 @@ fun WyuPageScaffold(
     // 主题必须 collectAsState：直接读 .value 在切主题时不会重组，
     // 底图就一直留着上一个主题的 sigma（冷启动切液态时表现为滑条失效）。
     val underlayBlurPercent = if (isLiquidTheme) liquidPercent else softGlassPercent
+    // 本页路由：遮罩只套在正在被窗口揭开的那一页上（LocalWyuMorphRoute 由
+    // WyuRoutePage 提供），首页和栈里其余页面共用这个壳，必须保持 1:1。
+    val morphRoute = LocalWyuMorphRoute.current
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
     val windowSize = LocalWindowInfo.current.containerSize
@@ -647,6 +695,25 @@ fun WyuPageScaffold(
     Box(
         Modifier
             .fillMaxSize()
+            // 打开时页面自己的遮罩：页面等比缩到窗口宽度、顶边钉在窗口顶，
+            // 窗口里先只有页面顶部那个正方形，再跟着窗口一起放大成整页。
+            // 整页一起走（背景、顶栏、悬浮层），否则缩小的内容和 1:1 的顶栏
+            // 会在窗口里错位。只改绘制，布局与命中区不变，所以触摸要等遮罩
+            // 贴近 1 才交出去（见 MorphInteractiveFrom）。
+            .graphicsLayer {
+                val mask = if (morphRoute != null && morphRoute == WyuMorphPageState.morphRoute) {
+                    activePageMask(size.width, size.height)
+                } else {
+                    null
+                }
+                if (mask != null) {
+                    transformOrigin = TransformOrigin(0f, 0f)
+                    scaleX = mask.scale
+                    scaleY = mask.scale
+                    translationX = mask.x
+                    translationY = mask.y
+                }
+            }
             .onGloballyPositioned { coordinates ->
                 // Origin stays at zero: underlays are baked in page space and
                 // cards sample relative to the page content. Tracking the
@@ -861,54 +928,9 @@ fun WyuActionBar(
         )
     }
     val density = LocalDensity.current
-    val largeFontPx = with(density) { largeStyle.fontSize.toPx() }
-    val largeLinePx = with(density) { largeStyle.lineHeight.toPx() }
-    val collapsedFontPx = with(density) { collapsedStyle.fontSize.toPx() }
-    val collapsedLinePx = with(density) { collapsedStyle.lineHeight.toPx() }
-    // Snapshot state on purpose: a settled page never re-runs its layer block,
-    // so first layout must itself be able to finish the capture below.
-    val largeTitleBounds = remember { mutableStateOf<Rect?>(null) }
-    val collapsedTitleBounds = remember { mutableStateOf<Rect?>(null) }
     val boost = LocalWyuCollapseBoost.current
-    // A bar without a large title publishes the collapsed spot as the morph
-    // target; every other bar clears it so a stale rect can never be used.
-    DisposableEffect(largeTitle) {
-        if (largeTitle) {
-            WyuMorphPageState.collapsedTitleBounds = null
-        }
-        onDispose {
-            if (!largeTitle) {
-                WyuMorphPageState.collapsedTitleBounds = null
-            }
-        }
-    }
     val effectiveFraction: () -> Float = {
         (collapsedFraction() + boost()).coerceIn(0f, 1f)
-    }
-    // Records where the title actually sits right now (expanded, collapsed or
-    // in between), so the return morph leaves from the visible geometry. Both
-    // the layout callbacks and the draw phase call it: layout settles the very
-    // first frame, while draw keeps the value fresh as the fraction moves.
-    fun captureExitTitle() {
-        val collapsed = collapsedTitleBounds.value ?: return
-        val large = largeTitleBounds.value
-        if (large == null) {
-            // Pages that keep the bar collapsed have no large title to
-            // interpolate from; the collapsed spot is the only geometry there is.
-            WyuMorphPageState.exitTitleBounds = collapsed
-            WyuMorphPageState.exitTitleFontPx = collapsedFontPx
-            WyuMorphPageState.exitTitleLinePx = collapsedLinePx
-            return
-        }
-        val f = effectiveFraction()
-        WyuMorphPageState.exitTitleBounds = Rect(
-            lerp(large.left, collapsed.left, f),
-            lerp(large.top, collapsed.top, f),
-            lerp(large.right, collapsed.right, f),
-            lerp(large.bottom, collapsed.bottom, f),
-        )
-        WyuMorphPageState.exitTitleFontPx = lerp(largeFontPx, collapsedFontPx, f)
-        WyuMorphPageState.exitTitleLinePx = lerp(largeLinePx, collapsedLinePx, f)
     }
     Box(modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth()) {
@@ -944,23 +966,13 @@ fun WyuActionBar(
                         baseAlpha = {
                             // Read at draw time: the host subcomposition can miss this
                             // state change, but layer invalidation never does.
-                            if (WyuMorphPageState.titleHidden) {
-                                0f
-                            } else if (largeTitle) {
+                            if (largeTitle) {
                                 effectiveFraction()
                             } else {
                                 1f
                             }
                         },
-                        onBounds = {
-                            collapsedTitleBounds.value = it
-                            if (!largeTitle) {
-                                WyuMorphPageState.collapsedTitleBounds = it
-                                WyuMorphPageState.collapsedTitleFontPx = collapsedFontPx
-                                WyuMorphPageState.collapsedTitleLinePx = collapsedLinePx
-                            }
-                            captureExitTitle()
-                        },
+                        onBounds = null,
                     )
                 }
                 Row(
@@ -982,16 +994,12 @@ fun WyuActionBar(
                         fraction = altFraction,
                         style = largeStyle,
                         baseAlpha = {
-                            if (WyuMorphPageState.titleHidden) 0f else 1f - effectiveFraction()
+                            1f - effectiveFraction()
                         },
-                        onBounds = {
-                            largeTitleBounds.value = it
-                            captureExitTitle()
-                        },
+                        onBounds = null,
                         modifier = Modifier.graphicsLayer {
                             val f = effectiveFraction()
                             translationY = -f * 10.dp.toPx()
-                            captureExitTitle()
                         },
                     )
                 }
@@ -1723,7 +1731,17 @@ fun WyuFloatingTabs(
  * 只想让「收尾」更利落（落地回弹、背景与壁纸的最后一点移动）时不要动这里，
  * 改 [CardMorph] 里的 exit 弹簧与 `MorphHandOffFadeMillis`。
  */
-const val WyuMotionSpeed = 1f
+object WyuMotion {
+    /**
+     * Live motion speed. Read inside composition, so a change re-runs whatever
+     * computed a duration or a spring from it. Tune it from the shell with
+     * "settings put global wyu_motion_speed 0.3" (1 = normal, smaller
+     * = slower); [com.wyutools.app.MainActivity] mirrors the setting here live.
+     */
+    var speed by androidx.compose.runtime.mutableStateOf(1f)
+}
+
+val WyuMotionSpeed: Float get() = WyuMotion.speed
 
 /**
  * Page transition timings: the pushed page is a full-width sheet that slides
@@ -1731,8 +1749,8 @@ const val WyuMotionSpeed = 1f
  * [WyuNavParentShiftFraction] — sideways only, it keeps its size; a pop slides
  * the sheet back out, pushing the revealed page back right.
  */
-val WyuNavEnterMillis = (400 / WyuMotionSpeed).toInt()
-val WyuNavExitMillis = (400 / WyuMotionSpeed).toInt()
+val WyuNavEnterMillis: Int get() = (400 / WyuMotionSpeed).toInt()
+val WyuNavExitMillis: Int get() = (400 / WyuMotionSpeed).toInt()
 
 /**
  * Accelerate-then-decelerate ease-in-out with a slightly longer deceleration

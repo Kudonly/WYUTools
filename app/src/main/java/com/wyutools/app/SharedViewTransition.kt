@@ -16,10 +16,6 @@ data class SharedCardSnapshot(
     val bitmap: Bitmap,
     val bounds: Rect,
     val radiusPx: Float,
-    val title: String? = null,
-    val titleBounds: Rect? = null,
-    val titleFontSizePx: Float = 0f,
-    val titleLineHeightPx: Float = 0f,
 )
 
 /**

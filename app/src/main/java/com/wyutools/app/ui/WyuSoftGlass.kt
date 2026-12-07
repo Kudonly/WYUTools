@@ -983,6 +983,12 @@ internal class WyuGlassUnderlay(
 internal val LocalWyuGlassUnderlay = compositionLocalOf<WyuGlassUnderlay?> { null }
 
 /**
+ * 当前页面在 NavHost 里的路由。窗口的页面遮罩只在「正在被它揭开的那一页」
+ * 上生效——首页和栈里别的页也共用同一个页面壳，没有这个标识它们会一起被缩放。
+ */
+internal val LocalWyuMorphRoute = compositionLocalOf<String?> { null }
+
+/**
  * Coordinates of the page's content root (the full-screen surface the
  * wallpaper underlay is baked for). Glass draws sample in page-local space so
  * a NavHost slide, which only translates the page through a graphics layer,

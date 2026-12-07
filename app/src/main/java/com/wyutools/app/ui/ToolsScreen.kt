@@ -133,7 +133,6 @@ fun ToolsContent(
 
 @Composable
 private fun ToolCard(
-    title: String,
     onClick: (SharedCardSnapshot?) -> Unit,
     route: String? = null,
     modifier: Modifier = Modifier,
@@ -151,27 +150,13 @@ private fun ToolCard(
     val density = LocalDensity.current
     val radiusPx = with(density) { cornerRadius.toPx() }
     val cardBounds = remember { Rect() }
-    val titleBounds = remember { Rect() }
-    // The title is an element of its own: the card layer below never contains
-    // it, and it is painted on top of that layer with the layout the Text node
-    // in the content reports. The morph's stretched card image is therefore
-    // always title-free, and the flying title is the only title on screen.
-    // Its place is resolved in the card's local coordinates at draw time:
-    // window coordinates go stale mid-swipe (pager layer offsets are applied
-    // without a global-position pass for both nodes in the same frame).
+    // The title is an element of its own: the content below reports its layout
+    // and place, and the card's draw pass paints it into the recorded layer —
+    // see the drawWithContent block. The morph's card image therefore carries
+    // the title instead of needing a separate flying element over the window.
     val titleLayout = remember { mutableStateOf<TextLayoutResult?>(null) }
     var cardCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var titleCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    val titleStyle = MiuixTheme.textStyles.headline2
-    val titleFontSizePx = with(density) { titleStyle.fontSize.toPx() }
-    val titleStyleLineHeightPx = with(density) {
-        val lineHeight = titleStyle.lineHeight
-        (if (lineHeight != androidx.compose.ui.unit.TextUnit.Unspecified) {
-            lineHeight
-        } else {
-            titleStyle.fontSize * 1.25f
-        }).toPx()
-    }
     var launching by remember { mutableStateOf(false) }
     val cardColors = if (color != null && contentColor != null) {
         CardDefaults.defaultColors(color = color, contentColor = contentColor)
@@ -200,14 +185,6 @@ private fun ToolCard(
                             bitmap = it,
                             bounds = Rect(cardBounds),
                             radiusPx = radiusPx,
-                            title = title,
-                            titleBounds = if (titleBounds.isEmpty) null else Rect(titleBounds),
-                            titleFontSizePx = titleFontSizePx,
-                            titleLineHeightPx = if (titleBounds.isEmpty) {
-                                titleStyleLineHeightPx
-                            } else {
-                                titleBounds.height().toFloat()
-                            },
                         )
                     },
                 )
@@ -242,22 +219,31 @@ private fun ToolCard(
                 )
             }
             .drawWithContent {
+                // The title is recorded into the layer itself, so the snapshot
+                // this card hands to the morph carries it: at progress 0 the
+                // window is the card at 1:1 and the title never vanishes, and
+                // on the way back the condensing card lands with its title
+                // already in place for the hand-off to the live element. Its
+                // place is resolved in the card's local coordinates at draw
+                // time: window coordinates go stale mid-swipe (pager layer
+                // offsets are applied without a global-position pass for both
+                // nodes in the same frame).
                 graphicsLayer.record {
                     this@drawWithContent.drawContent()
+                    val layout = titleLayout.value
+                    val card = cardCoordinates
+                    val title = titleCoordinates
+                    if (layout != null &&
+                        card != null && title != null &&
+                        card.isAttached && title.isAttached
+                    ) {
+                        drawText(
+                            textLayoutResult = layout,
+                            topLeft = card.localPositionOf(title, Offset.Zero),
+                        )
+                    }
                 }
                 drawLayer(graphicsLayer)
-                val layout = titleLayout.value
-                val card = cardCoordinates
-                val title = titleCoordinates
-                if (layout != null && !WyuMorphPageState.titleHidden &&
-                    card != null && title != null &&
-                    card.isAttached && title.isAttached
-                ) {
-                    drawText(
-                        textLayoutResult = layout,
-                        topLeft = card.localPositionOf(title, Offset.Zero),
-                    )
-                }
             },
         insideMargin = PaddingValues(0.dp),
         cornerRadius = cornerRadius,
@@ -267,22 +253,10 @@ private fun ToolCard(
             Modifier
                 .drawWithContent {
                     // Reserved for layout only; the card's draw pass paints the
-                    // title above the recorded layer.
+                    // title into the recorded layer.
                 }
                 .onGloballyPositioned { coordinates ->
                     titleCoordinates = coordinates
-                    val bounds = coordinates.boundsInWindow()
-                    val origin = if (SharedViewTransition.boundsUseWindowCoordinate) {
-                        null
-                    } else {
-                        IntArray(2).also(view::getLocationOnScreen)
-                    }
-                    titleBounds.set(
-                        bounds.left.roundToInt() + (origin?.get(0) ?: 0),
-                        bounds.top.roundToInt() + (origin?.get(1) ?: 0),
-                        bounds.right.roundToInt() + (origin?.get(0) ?: 0),
-                        bounds.bottom.roundToInt() + (origin?.get(1) ?: 0),
-                    )
                 },
         ) { layoutResult ->
             titleLayout.value = layoutResult
@@ -298,7 +272,7 @@ private fun ToolEntry(
     route: String,
     onClick: (SharedCardSnapshot?) -> Unit,
 ) {
-    ToolCard(title = title, onClick = onClick, route = route) { titleModifier, onTitleLayout ->
+    ToolCard(onClick = onClick, route = route) { titleModifier, onTitleLayout ->
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -365,7 +339,7 @@ private fun TodayToolEntry(
             append(" 节课")
         }
     }
-    ToolCard(title = "今日", onClick = onClick, route = route) { titleModifier, onTitleLayout ->
+    ToolCard(onClick = onClick, route = route) { titleModifier, onTitleLayout ->
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -432,7 +406,6 @@ private fun ScheduleToolEntry(
     }.orEmpty().ifBlank { "好好休息吧！( ˘ω˘ )" }
 
     ToolCard(
-        title = "课表",
         onClick = onClick,
         route = route,
     ) { titleModifier, onTitleLayout ->

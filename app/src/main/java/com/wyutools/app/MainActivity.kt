@@ -5,6 +5,11 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.database.ContentObserver
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -25,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -40,7 +46,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -58,10 +63,13 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.wyutools.app.ui.AuthLoginScreen
 import com.wyutools.app.ui.CardMorphOverlay
+import com.wyutools.app.ui.activePageMask
+import com.wyutools.app.ui.PageMask
 import com.wyutools.app.ui.MorphBackdropDriver
 import com.wyutools.app.ui.CommonCardsScreen
 import com.wyutools.app.ui.CardReturnOverlay
 import com.wyutools.app.ui.ElecScreen
+import com.wyutools.app.ui.LocalWyuMorphRoute
 import com.wyutools.app.ui.EvalScreen
 import com.wyutools.app.ui.ExamScreen
 import com.wyutools.app.ui.GymScreen
@@ -93,6 +101,7 @@ import com.wyutools.app.ui.SoftGlassAdvancedScreen
 import com.wyutools.app.ui.WyuMorphPageState
 import com.wyutools.app.ui.WyuMorphStyle
 import com.wyutools.app.ui.WyuNavEasing
+import com.wyutools.app.ui.WyuMotion
 import com.wyutools.app.ui.WyuNavEnterMillis
 import com.wyutools.app.ui.WyuNavExitMillis
 import com.wyutools.app.ui.WyuNavParentShiftFraction
@@ -120,10 +129,45 @@ import kotlin.coroutines.resume
 private const val MorphOpenZ = 100f
 private const val MorphReturnZ = 10f
 
+/** Global settings row the shell writes to change [WyuMotion] speed live:
+ *  `adb shell settings put global wyu_motion_speed 0.3`. Mirrored into
+ *  [WyuMotion.speed] on start and on every change, so pacing can be tuned
+ *  without rebuilding the app. */
+private const val MotionSpeedSettingKey = "wyu_motion_speed"
+
 class MainActivity : ComponentActivity() {
+    private val motionSpeedObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) = applyMotionSpeed()
+        override fun onChange(selfChange: Boolean, uri: Uri?) = applyMotionSpeed()
+    }
+
+    private fun observeMotionSpeed() {
+        applyMotionSpeed()
+        runCatching {
+            contentResolver.registerContentObserver(
+                Settings.Global.getUriFor(MotionSpeedSettingKey),
+                false,
+                motionSpeedObserver,
+            )
+        }
+    }
+
+    private fun applyMotionSpeed() {
+        val value = runCatching {
+            Settings.Global.getFloat(contentResolver, MotionSpeedSettingKey, 1f)
+        }.getOrDefault(1f)
+        WyuMotion.speed = if (value in 0.1f..8f) value else 1f
+    }
+
+    override fun onDestroy() {
+        runCatching { contentResolver.unregisterContentObserver(motionSpeedObserver) }
+        super.onDestroy()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        observeMotionSpeed()
         val initialRoute = SharedViewTransition.featureRouteOrNull(
             intent.getStringExtra(SharedViewTransition.EXTRA_START_ROUTE),
         ) ?: "home"
@@ -187,6 +231,28 @@ fun WyuApp(
     val navCount = remember { intArrayOf(stackRoutes.size) }
     val pageRevealSharp = stackRoutes.size < navCount[0]
     navCount[0] = stackRoutes.size
+    // A pushed page leaves the one below it hit-testable for the whole slide,
+    // so a double tap used to push a second copy and replay the same entrance.
+    // One open per route per travel: a different subpage is not held back by the
+    // one just opened, and a route already on top is never pushed onto itself.
+    val subpageOpens = remember { HashMap<String, Long>() }
+    LaunchedEffect(pageRevealSharp) {
+        // Coming back is a fresh intent: a pop hands the entry back at once
+        // instead of leaving the button dead for the rest of the window.
+        if (pageRevealSharp) subpageOpens.clear()
+    }
+    fun openSubpage(route: String, prepare: () -> Unit = {}) {
+        if (nav.currentBackStackEntry?.destination?.route == route) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val last = subpageOpens[route]
+        if (last != null && now - last < WyuNavEnterMillis.toLong()) return
+        subpageOpens[route] = now
+        // Whatever the destination reads has to change only when the push really
+        // happens, otherwise a dropped tap would leave the open page showing the
+        // second tap's term.
+        prepare()
+        nav.navigate(route)
+    }
     // Backdrop scrim for the strips a receded page bares around itself: the
     // page's own scrim is clipped to its shape, so without this the wallpaper
     // edges stay bright while the page under a push dims.
@@ -243,13 +309,21 @@ fun WyuApp(
     // The in-flight open capture. A second tap supersedes it instead of being
     // dropped while these few frames are being recorded.
     var openJob by remember { mutableStateOf<Job?>(null) }
+    // The page snapshot of an opening, taken while the window is still growing.
+    //
+    // An interrupt used to be the first moment anyone asked for the page's
+    // pixels, which meant the hole had nothing to show for its first frames and
+    // fell back to the card's own colour — the flash at the start of every
+    // reversal. With the snapshot already in hand, the interrupt paints the page
+    // from its very first frame and can still pop the stack on that same frame,
+    // so rapid open/interrupt chains keep their pace.
+    var pagePrimeJob by remember { mutableStateOf<Job?>(null) }
     val openGen = remember { intArrayOf(0) }
     val scope = rememberCoroutineScope()
     fun settleMorphState() {
         // A retiring window is a parallel visual layer only: it must not claim
-        // the title, the source slot or the settled state of the new morph.
+        // the source slot or the settled state of the new morph.
         val liveReturn = returnMorph?.takeUnless { it.retiring }
-        WyuMorphPageState.titleHidden = cardMorph != null || liveReturn != null
         if (cardMorph == null && liveReturn == null) {
             WyuMorphPageState.contentProgress = 1f
         }
@@ -279,6 +353,13 @@ fun WyuApp(
     val pageLayer = rememberGraphicsLayer()
     var pageCaptureRequested by remember { mutableStateOf(false) }
     val pageCaptureDone = remember { booleanArrayOf(false) }
+    // Which route the requested snapshot is allowed to contain. A capture is
+    // raised right after `navigate()`, and the frame the hook answers can still
+    // be the one *before* the NavHost swapped its content — recording that
+    // frame bakes the previous destination (home) into the "page" snapshot,
+    // which then shows up as the level above flashing inside the window. The
+    // hook skips such frames and waits for the requested destination instead.
+    var pageCaptureRoute by remember { mutableStateOf<String?>(null) }
     // The wallpaper is recorded from the window backdrop: it paints the
     // wallpaper for every page and is not part of the NavHost.
     val wallpaperLayer = rememberGraphicsLayer()
@@ -295,8 +376,24 @@ fun WyuApp(
     }
     val pageStartsSharp = coldStart.value || cardMorph != null || returnMorph != null
 
-    suspend fun recordNavHostPage(): Bitmap? {
-        withFrameNanos { }
+    /**
+     * [startImmediately] skips the leading frame wait. Used by an interrupt,
+     * where the page is about to be popped and every frame counts: the request
+     * is raised while the frame is still open, so the draw hook answers on the
+     * next one instead of the one after.
+     *
+     * [expectedRoute] only accepts a frame in which the NavHost is already
+     * drawing that destination. Without it a request raised immediately after
+     * `navigate()` can be answered a frame early, recording home instead of the
+     * page being opened.
+     */
+    suspend fun recordNavHostPage(
+        startImmediately: Boolean = false,
+        expectedRoute: String? = null,
+    ): PageShot? {
+        if (!startImmediately) withFrameNanos { }
+        WyuMorphPageState.pageMaskAtCapture = null
+        pageCaptureRoute = expectedRoute
         pageCaptureRequested = true
         var frames = 0
         // The draw hook normally answers on the next frame. If the page is not
@@ -309,10 +406,15 @@ fun WyuApp(
             frames++
         }
         pageCaptureRequested = false
+        pageCaptureRoute = null
         val recorded = pageCaptureDone[0]
         pageCaptureDone[0] = false
         return if (recorded) {
-            runCatching { pageLayer.toImageBitmap().asAndroidBitmap() }.getOrNull()
+            val bitmap = runCatching { pageLayer.toImageBitmap().asAndroidBitmap() }.getOrNull()
+            // The mask is read from the very frame the hook recorded, so the
+            // pixels and the transform they were baked with can never come from
+            // two different frames.
+            if (bitmap != null) PageShot(bitmap, WyuMorphPageState.pageMaskAtCapture) else null
         } else {
             null
         }
@@ -368,13 +470,56 @@ fun WyuApp(
             // Capture the destination before it leaves the host: the reverse
             // window is painted from these pixels afterwards.
             if (cardMorph !== current) return@launch
-            val page = current.page ?: recordNavHostPage()
+            // The opening primed a snapshot already, so the reverse has pixels
+            // from its very first frame and never shows the card's own colour
+            // inside the hole. That primed frame, though, was recorded while
+            // the page was still shrunk to a sliver: `drawPageInMask` has to
+            // scale it back up by `mask.scale / baked.scale`, and a bitmap
+            // recorded at a fraction of its size comes back blurred — the whole
+            // reverse looked soft.
+            //
+            // So record one more, this time with the mask the window is wearing
+            // *now*: the compensation collapses to ~1 and the window carries the
+            // page's own sharp pixels. It costs a single frame, and the primed
+            // snapshot covers that frame, so nothing flashes.
+            //
+            // The priming job shares the capture flags; stop it before asking
+            // for this frame.
+            pagePrimeJob?.cancel()
+            pagePrimeJob = null
+            val sharp = recordNavHostPage(
+                startImmediately = true,
+                expectedRoute = current.route,
+            )
             if (cardMorph !== current) return@launch
-            if (page != null) cardMorph = current.copy(page = page)
+            // Null means the page never answered the draw hook; keep whatever
+            // the opening primed rather than dropping the only pixels we have.
+            //
+            // Pixels and mask always move as one pair: the mask is what the
+            // window needs to know to undo the shrink baked into them. Replacing
+            // one without the other is what put a small, off-centre page inside
+            // a large window with the level above showing around it.
+            if (sharp != null) {
+                cardMorph = cardMorph?.copy(page = sharp.bitmap, pageMask = sharp.mask)
+            } else if (current.page == null) {
+                // Nothing was primed and this frame could not be recorded: fall
+                // back to a plain capture so the reverse is not left without
+                // page pixels at all.
+                val late = recordNavHostPage(expectedRoute = current.route)
+                if (cardMorph !== current) return@launch
+                if (late != null) {
+                    cardMorph = cardMorph?.copy(page = late.bitmap, pageMask = late.mask)
+                }
+            }
             // Home becomes the live destination while the reverse is still
             // playing, so its cards are real, hit-testable composables from
             // this point on. The overlay paints the whole screen from
             // snapshots, so the swap is invisible.
+            //
+            // This must stay as early as possible: the whole point of the
+            // interrupt is that another card can be opened on the next press.
+            // Only the one frame the sharp capture needs sits here, and it is
+            // answered while the page is still drawing.
             if (nav.currentBackStackEntry?.destination?.route == current.route) {
                 nav.popBackStack()
             }
@@ -485,18 +630,9 @@ fun WyuApp(
             activity != null
         ) {
             returnReopen.value = false
-            // Freeze the title's current visible geometry (collapsed or expanded)
-            // before hiding it, so the return flight leaves from where the title
-            // actually sits instead of snapping to the expanded large-title spot.
-            val titleStartBounds = WyuMorphPageState.exitTitleBounds
-            val titleStartFontPx = WyuMorphPageState.exitTitleFontPx
-            val titleStartLinePx = WyuMorphPageState.exitTitleLinePx
-            // Hide the live title before recording: the overlay's flying title
-            // sits over the same spot from this frame on, so the page snapshot
-            // comes out clean and the page itself never visibly loses it. A
-            // title-less source (a 更多 icon, a top bar button) has no flight to
-            // hand the title to, so its page keeps drawing its own.
-            WyuMorphPageState.titleHidden = snapshot.title != null
+            // The page keeps its own title through the whole close now: it rides
+            // the page mask back into the card, so there is no flight to hand
+            // it to and nothing to hide.
             returnRunning.value = true
             WyuMorphPageState.returnSettling = true
             // Same rule on the way home: home is about to compose underneath the
@@ -510,9 +646,6 @@ fun WyuApp(
                 null,
                 homeLayers[toolRoute],
                 style = morphStyles[toolRoute] ?: WyuMorphStyle.Tile,
-                titleStartBounds = titleStartBounds,
-                titleStartFontPx = titleStartFontPx,
-                titleStartLinePx = titleStartLinePx,
             )
             closeCaptureJob = scope.launch {
                 val page = recordNavHostPage()
@@ -523,7 +656,7 @@ fun WyuApp(
                     // whole return and is interactive the instant the window
                     // lands. Its state is saved so an interrupted return can
                     // re-navigate straight back into the same page.
-                    returnMorph = returnMorph?.copy(page = page)
+                    returnMorph = returnMorph?.copy(page = page.bitmap, pageMask = page.mask)
                     if (nav.currentBackStackEntry?.destination?.route == toolRoute) {
                         nav.popBackStack(toolRoute, inclusive = true, saveState = true)
                     }
@@ -531,7 +664,6 @@ fun WyuApp(
                     returnMorph = null
                     returnRunning.value = false
                     WyuMorphPageState.returnSettling = false
-                    WyuMorphPageState.titleHidden = false
                     if (nav.currentBackStackEntry?.destination?.route == toolRoute) {
                         nav.popBackStack()
                     }
@@ -555,6 +687,11 @@ fun WyuApp(
         closeCaptureJob = null
         cancelCaptureJob?.cancel()
         cancelCaptureJob = null
+        // The primed page belongs to the window being superseded; the new one
+        // primes its own. Left running it would write the shared capture flags
+        // under the new window.
+        pagePrimeJob?.cancel()
+        pagePrimeJob = null
         pageCaptureRequested = false
         wallpaperCaptureRequested = false
         pageCaptureDone[0] = false
@@ -576,6 +713,7 @@ fun WyuApp(
                     route = opening.route,
                     snapshot = opening.snapshot,
                     page = opening.page,
+                    pageMask = opening.pageMask,
                     home = opening.home,
                     style = opening.style,
                     retiring = true,
@@ -613,6 +751,15 @@ fun WyuApp(
         }
         returnReopen.value = false
         returnMorph = retiring
+        // The page mask belongs to the window that is being handed over, and
+        // that window is now only a parallel visual layer. Drop the mask here,
+        // synchronously: until the new window publishes its own rect and
+        // progress, the page that is leaving the stack must not keep wearing
+        // the old window's mask — it would sit at the old window's geometry
+        // while the parallel close keeps shrinking its own, and the seam
+        // between the two shows the home straight through. The new overlay
+        // claims the token again on its first frame.
+        WyuMorphPageState.invalidateWindows()
         WyuMorphPageState.contentProgress = 1f
         WyuMorphPageState.returnSettling = false
         // Synchronous, so the very next DOWN is not mistaken for a press on a
@@ -677,7 +824,6 @@ fun WyuApp(
                     if (layers != null) {
                         homeLayers[toolRoute] = layers
                         openCancel.value = false
-                        WyuMorphPageState.titleHidden = card.title != null
                         cardMorph = CardMorph(
                             toolRoute,
                             card,
@@ -708,6 +854,36 @@ fun WyuApp(
                         // false until onFinished, so the whole secondary page
                         // looked empty for the entire animation.
                         WyuMorphPageState.morphSettled = true
+                        // Take the page's pixels now, while the destination is
+                        // composing, so a BACK in the middle of this opening has
+                        // them in hand. Nothing waits on it: the open plays
+                        // exactly as before, and the interrupt simply finds the
+                        // page already there instead of capturing it first.
+                        //
+                        // The wait before the request is what keeps home out of
+                        // this snapshot: `navigate()` has already updated the
+                        // back stack, but the NavHost only swaps its content on
+                        // a later composition, so a request raised on the next
+                        // frame can still be answered with the destination *it
+                        // came from*. Those few frames are the ones this waits
+                        // out — they cost nothing, the open does not wait on
+                        // this job at all.
+                        pagePrimeJob?.cancel()
+                        pagePrimeJob = scope.launch {
+                            withFrameNanos { }
+                            withFrameNanos { }
+                            withFrameNanos { }
+                            val page = recordNavHostPage(expectedRoute = toolRoute)
+                            // A shot without a mask was taken on a frame the
+                            // window did not own the page yet — that is the
+                            // level above, not the destination. Drop it rather
+                            // than paint home inside the reverse window.
+                            if (page == null || page.mask == null) return@launch
+                            val current = cardMorph ?: return@launch
+                            if (current.snapshot === card && current.page == null) {
+                                cardMorph = current.copy(page = page.bitmap, pageMask = page.mask)
+                            }
+                        }
                         // The morph window now covers the ghost; release it
                         // once the overlay has drawn.
                         withFrameNanos { }
@@ -774,8 +950,23 @@ fun WyuApp(
                 .fillMaxSize()
                 .drawWithContent {
                     if (pageCaptureRequested && !pageCaptureDone[0]) {
-                        pageLayer.record { this@drawWithContent.drawContent() }
-                        pageCaptureDone[0] = true
+                        // Only accept a frame in which the NavHost is already
+                        // showing the destination the caller asked for. The
+                        // frame right after `navigate()` can still lay out the
+                        // previous destination, and recording that one puts
+                        // home inside the "page" snapshot.
+                        val wanted = pageCaptureRoute
+                        val showing = nav.currentBackStackEntry?.destination?.route
+                        if (wanted == null || wanted == showing) {
+                            // Record the mask that is on the page in this very
+                            // frame, together with its pixels: they are already
+                            // shrunk and moved by it, so the window that paints
+                            // this snapshot has to compensate, not scale again.
+                            WyuMorphPageState.pageMaskAtCapture =
+                                activePageMask(size.width, size.height)
+                            pageLayer.record { this@drawWithContent.drawContent() }
+                            pageCaptureDone[0] = true
+                        }
                     }
                     drawContent()
                 },
@@ -861,8 +1052,8 @@ fun WyuApp(
                         onOpenIcon = { tool, card ->
                             openTool(tool.route, card, WyuMorphStyle.Tile)
                         },
-                        onLogin = { nav.navigate("me/login") },
-                        onOpenJxgl = { nav.navigate("me/jxgl") },
+                        onLogin = { openSubpage("me/login") },
+                        onOpenJxgl = { openSubpage("me/jxgl") },
                         onOpenSettings = { card ->
                             openTool(
                                 SharedViewTransition.ROUTE_SETTINGS,
@@ -889,7 +1080,7 @@ fun WyuApp(
                     TodayScreen(
                         vm = app.scheduleViewModel,
                         authVm = authVm,
-                        onLogin = { nav.navigate("me/login") },
+                        onLogin = { openSubpage("me/login") },
                         onBack = { closeTool(ROUTE_TODAY) },
                     )
                 }
@@ -905,7 +1096,7 @@ fun WyuApp(
                     ScheduleScreen(
                         vm = app.scheduleViewModel,
                         authVm = authVm,
-                        onLogin = { nav.navigate("me/login") },
+                        onLogin = { openSubpage("me/login") },
                         onBack = { closeTool(SharedViewTransition.ROUTE_SCHEDULE) },
                     )
                 }
@@ -921,7 +1112,7 @@ fun WyuApp(
                     SettingsScreen(
                         authVm = authVm,
                         onBack = { closeTool(SharedViewTransition.ROUTE_SETTINGS) },
-                        onOpenAdvanced = { nav.navigate("settings/advanced") },
+                        onOpenAdvanced = { openSubpage("settings/advanced") },
                     )
                 }
             }
@@ -947,7 +1138,7 @@ fun WyuApp(
                     CampusScreen(
                         vm = app.campusViewModel,
                         onBack = { closeTool(ROUTE_CAMPUS) },
-                        onOpenAccounts = { nav.navigate(ROUTE_CAMPUS_ACCOUNTS) },
+                        onOpenAccounts = { openSubpage(ROUTE_CAMPUS_ACCOUNTS) },
                     )
                 }
             }
@@ -975,7 +1166,7 @@ fun WyuApp(
                     ExamScreen(
                         vm = app.examViewModel,
                         authVm = authVm,
-                        onLogin = { nav.navigate("me/login") },
+                        onLogin = { openSubpage("me/login") },
                         onBack = { closeTool(ROUTE_EXAM) },
                     )
                 }
@@ -991,7 +1182,7 @@ fun WyuApp(
                     GradesScreen(
                         vm = app.academicsViewModel,
                         authVm = authVm,
-                        onLogin = { nav.navigate("me/login") },
+                        onLogin = { openSubpage("me/login") },
                         onBack = { closeTool(ROUTE_GRADES) },
                     )
                 }
@@ -1007,7 +1198,7 @@ fun WyuApp(
                     GpaScreen(
                         vm = app.academicsViewModel,
                         authVm = authVm,
-                        onLogin = { nav.navigate("me/login") },
+                        onLogin = { openSubpage("me/login") },
                         onBack = { nav.popBackStack() },
                     )
                 }
@@ -1023,7 +1214,7 @@ fun WyuApp(
                     EvalScreen(
                         vm = app.academicsViewModel,
                         authVm = authVm,
-                        onLogin = { nav.navigate("me/login") },
+                        onLogin = { openSubpage("me/login") },
                         onBack = { closeTool(ROUTE_EVAL) },
                     )
                 }
@@ -1039,10 +1230,11 @@ fun WyuApp(
                     PhysicalScreen(
                         vm = app.academicsViewModel,
                         authVm = authVm,
-                        onLogin = { nav.navigate("me/login") },
+                        onLogin = { openSubpage("me/login") },
                         onOpenDetail = { term ->
-                            app.academicsViewModel.openPhysicalDetail(term)
-                            nav.navigate(ROUTE_PHYSICAL_DETAIL)
+                            openSubpage(ROUTE_PHYSICAL_DETAIL) {
+                                app.academicsViewModel.openPhysicalDetail(term)
+                            }
                         },
                         onBack = { closeTool(ROUTE_PHYSICAL) },
                     )
@@ -1094,7 +1286,7 @@ fun WyuApp(
                     JxglWebScreen(
                         vm = authVm,
                         onBack = goBack,
-                        onLogin = { nav.navigate("me/login") },
+                        onLogin = { openSubpage("me/login") },
                     )
                 }
             }
@@ -1110,8 +1302,8 @@ fun WyuApp(
                     LxtScreen(
                         vm = lxtVm,
                         onBack = { closeTool(SharedViewTransition.ROUTE_LXT) },
-                        onBind = { nav.navigate("lxt/bind") },
-                        onBindValve = { nav.navigate("lxt/valve") },
+                        onBind = { openSubpage("lxt/bind") },
+                        onBindValve = { openSubpage("lxt/valve") },
                     )
                 }
             }
@@ -1171,7 +1363,7 @@ fun WyuApp(
                     GymScreen(
                         vm = gymVm,
                         authVm = authVm,
-                        onLogin = { nav.navigate("me/login") },
+                        onLogin = { openSubpage("me/login") },
                         onBack = { closeTool(SharedViewTransition.ROUTE_GYM) },
                     )
                 }
@@ -1227,8 +1419,10 @@ fun WyuApp(
                 snapshot = morph.snapshot,
                 home = morph.home,
                 page = morph.page,
+                pageMask = morph.pageMask,
                 cancelRequested = openCancel.value,
                 style = morph.style,
+                route = morph.route,
                 modifier = Modifier.zIndex(MorphOpenZ),
                 suppressPageSettle = morph.suppressPageSettle,
                 onCovered = {
@@ -1300,7 +1494,6 @@ fun WyuApp(
                     // underneath, with the shadow it draws itself.
                     if (cardMorph?.snapshot === morph.snapshot) {
                         WyuMorphPageState.flyingRoute = null
-                        WyuMorphPageState.titleHidden = false
                     }
                 },
             )
@@ -1309,6 +1502,7 @@ fun WyuApp(
             CardReturnOverlay(
                 snapshot = morph.snapshot,
                 page = morph.page,
+                pageMask = morph.pageMask,
                 home = morph.home,
                 reopenRequested = returnReopen.value,
                 style = morph.style,
@@ -1325,9 +1519,6 @@ fun WyuApp(
                 // flashes back to its default zoom between two cards.
                 drawBackdrop = { cardMorph == null },
                 initialFraction = morph.initialFraction,
-                titleStartBounds = morph.titleStartBounds,
-                titleStartFontPx = morph.titleStartFontPx,
-                titleStartLinePx = morph.titleStartLinePx,
                 onTap = { returnReopen.value = true },
                 onHandedOff = {
                     // The window has landed pixel-for-pixel on the live home and
@@ -1338,7 +1529,6 @@ fun WyuApp(
                         live?.snapshot === morph.snapshot
                     ) {
                         WyuMorphPageState.flyingRoute = null
-                        WyuMorphPageState.titleHidden = false
                     }
                 },
                 onSwap = {
@@ -1424,6 +1614,7 @@ fun WyuApp(
                 CardReturnOverlay(
                     snapshot = layer.snapshot,
                     page = layer.page,
+                    pageMask = layer.pageMask,
                     home = layer.home,
                     reopenRequested = false,
                     style = layer.style,
@@ -1473,15 +1664,34 @@ private fun WyuRoutePage(
         // dimmed would flash the whole screen dark at the hand-off.
         startDimmed = reveal && !activeOverride,
     ) {
-        content()
+        CompositionLocalProvider(LocalWyuMorphRoute provides route) {
+            content()
+        }
     }
 }
+
+/**
+ * A recorded page: its pixels plus the mask that was baked into them on that
+ * same frame.
+ *
+ * These two have to travel together. The NavHost records the page inside its own
+ * mask, so the shrink and the offset are already in the bitmap; the overlay only
+ * applies the *difference* to the mask the window wears now. Keeping the mask in
+ * a single global slot meant a failed re-capture could clear it while the
+ * previous bitmap stayed in place — the window then scaled that bitmap from 1:1
+ * and the page came out as a small off-centre window with the level above
+ * showing around it.
+ */
+private data class PageShot(val bitmap: Bitmap, val mask: PageMask?)
 
 private data class CardMorph(
     val route: String,
     val snapshot: SharedCardSnapshot,
     val home: SharedHomeLayers,
     val page: Bitmap? = null,
+    /** The mask baked into [page]'s pixels; always recorded on the same frame as
+     *  the bitmap. Compensation in the overlay needs both or neither. */
+    val pageMask: PageMask? = null,
     val style: WyuMorphStyle = WyuMorphStyle.Tile,
     /** Born from an interrupt: the page is already at rest, so this morph
      *  must not sink/shrink it again. */
@@ -1493,15 +1703,14 @@ private data class CardReturn(
     val snapshot: SharedCardSnapshot,
     val page: Bitmap?,
     val home: SharedHomeLayers?,
+    /** The mask baked into [page]'s pixels; see [CardMorph.pageMask]. */
+    val pageMask: PageMask? = null,
     val style: WyuMorphStyle = WyuMorphStyle.Tile,
     /** Parallel close left behind by a press. Keeps its own animation but
      *  owns no navigation and no global page state. */
     val retiring: Boolean = false,
     /** Close progress to resume from when taking over an interrupted open. */
     val initialFraction: Float = 0f,
-    val titleStartBounds: Rect? = null,
-    val titleStartFontPx: Float = 0f,
-    val titleStartLinePx: Float = 0f,
 )
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
