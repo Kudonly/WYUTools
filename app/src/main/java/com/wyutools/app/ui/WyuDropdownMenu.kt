@@ -1,9 +1,12 @@
 package com.wyutools.app.ui
 
+import android.view.HapticFeedbackConstants
 import android.view.View
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -19,6 +22,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -34,11 +38,15 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.UnfoldMore
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -55,6 +63,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.GraphicsLayerScope
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import top.yukonga.miuix.kmp.blur.Backdrop
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -80,6 +90,7 @@ import top.yukonga.miuix.kmp.material.GlassShape
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.roundToInt
 
@@ -101,7 +112,7 @@ import kotlin.math.roundToInt
  * @param modifier 作用于面板本身。
  * @param minWidth 菜单最小宽度。
  * @param maxWidth 菜单最大宽度。
- * @param content 选项列表，通常是一串 [WyuDropdownItem]。
+ * @param items 选项列表；按住上下滑动会连续选中，松手即选择。
  */
 @Composable
 internal fun WyuDropdownMenu(
@@ -111,11 +122,55 @@ internal fun WyuDropdownMenu(
     modifier: Modifier = Modifier,
     minWidth: Dp = 140.dp,
     maxWidth: Dp = 320.dp,
-    content: @Composable ColumnScope.() -> Unit,
+    items: List<WyuMenuItem>,
 ) {
-    // 收起动画播完之前不能把 Popup 拆掉，否则会「啪」地消失。
-    var mounted by remember { mutableStateOf(false) }
-    val transition = updateTransition(targetState = expanded, label = "wyuDropdown")
+    WyuAnchoredMenuPopup(
+        expanded = expanded,
+        onDismissRequest = onDismissRequest,
+        anchor = anchor,
+        items = items,
+        style = WyuMenuStyle.Dropdown,
+        modifier = modifier,
+        minWidth = minWidth,
+        maxWidth = maxWidth,
+        placement = WyuMenuPlacement.Dropdown,
+    )
+}
+
+/** 菜单相对锚点的摆放方式：贴右缘弧线生长，或（顶栏）挂在锚点正下方从锚点长开。 */
+internal enum class WyuMenuPlacement { Dropdown, BelowAnchor }
+
+/**
+ * 下拉菜单与顶栏玻璃菜单共用的弹出层：同一份量宽、摆放、弹簧形变、玻璃面板、
+ * 滑动选择与拖拽形变实现；选项样式（[style]）与形变方式由调用方选。
+ *
+ * @param fromAnchor 为 true 时面板从锚点控件本身的矩形长开、收起时缩回同一个矩形
+ *   （miuix `GlassTransformPopup` 的节奏：尺寸/中心两条反向弹簧，按钮拷贝与内容交叉淡入淡出）；
+ *   为 false 时走下拉菜单的弧线胶囊方案。
+ * @param anchorContent 顶栏菜单长开/缩回期间叠在面板上的按钮内容（顶栏图标），
+ *   仅在 [fromAnchor] 时生效。
+ * @param onActiveChange 真实锚点按钮应显示的不透明度（0 隐藏、1 显示）；顶栏菜单收尾时与面板交叉淡入淡出。
+ * @param backdrop 面板采样的页面录制层；为 null 时取 [LocalWyuPageBackdrop]。
+ */
+@Composable
+internal fun WyuAnchoredMenuPopup(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    anchor: Rect,
+    items: List<WyuMenuItem>,
+    style: WyuMenuStyle,
+    modifier: Modifier = Modifier,
+    minWidth: Dp = 140.dp,
+    maxWidth: Dp = 320.dp,
+    placement: WyuMenuPlacement = WyuMenuPlacement.Dropdown,
+    fromAnchor: Boolean = false,
+    anchorContent: (@Composable () -> Unit)? = null,
+    onActiveChange: (Float) -> Unit = {},
+    backdrop: Backdrop? = null,
+) {
+    val currentOnActiveChange by rememberUpdatedState(onActiveChange)
+    val transition = updateTransition(targetState = expanded, label = "wyuAnchoredMenu")
+    // ---- 下拉菜单：弧线胶囊（尺寸/中心/淡入淡出/收起模糊）----
     // 尺寸：进场 response 0.35、出场 0.22。
     val size by transition.animateFloat(
         transitionSpec = {
@@ -158,11 +213,61 @@ internal fun WyuDropdownMenu(
         },
         label = "wyuDropdownBlur",
     ) { if (it) 1f else 0f }
+    // ---- 顶栏菜单：从按钮矩形长成面板（miuix GlassTransformPopup 同款节奏）----
+    // 尺寸进场 response 0.4、出场 0.28；中心进场 0.25、出场 0.4 —— 两条方向相反的弹簧
+    // 让面板先甩到位再长满（进场）/先收尺寸再归位（出场），动的是同一条曲线。
+    val bounds by transition.animateFloat(
+        transitionSpec = { morphSpring(if (targetState) 0.4f else 0.28f) },
+        label = "wyuMorphBounds",
+    ) { if (it) 1f else 0f }
+    val centerProgress by transition.animateFloat(
+        transitionSpec = { morphSpring(if (targetState) 0.25f else 0.4f) },
+        label = "wyuMorphCenter",
+    ) { if (it) 1f else 0f }
+    // 按钮拷贝 80ms 淡出（进场立刻开始），缩回时延后 50ms 淡入。
+    val iconMaterial by transition.animateFloat(
+        transitionSpec = {
+            tween(
+                durationMillis = MorphMaterialMillis,
+                delayMillis = if (targetState) 0 else MorphMaterialDelayMillis,
+                easing = LinearEasing,
+            )
+        },
+        label = "wyuMorphIconFade",
+    ) { if (it) 1f else 0f }
+    // 菜单内容 80ms 淡入（进场延后 50ms 等按钮拷贝先散），缩回时立刻淡出。
+    val contentMaterial by transition.animateFloat(
+        transitionSpec = {
+            tween(
+                durationMillis = MorphMaterialMillis,
+                delayMillis = if (targetState) MorphMaterialDelayMillis else 0,
+                easing = LinearEasing,
+            )
+        },
+        label = "wyuMorphContentFade",
+    ) { if (it) 1f else 0f }
 
-    LaunchedEffect(expanded) { if (expanded) mounted = true }
-    val active = expanded || size > 0.0001f
-    LaunchedEffect(active) { if (!active) mounted = false }
-    if (!mounted) return
+    // 收起动画停稳之前都要继续挂载 Popup（播完才拆，否则会「啪」地消失）。
+    val morphProgress = maxOf(bounds, centerProgress)
+    val active = expanded || if (fromAnchor) {
+        morphProgress > ArcVisibilityThreshold
+    } else {
+        size > 0.0001f
+    }
+    // 顶栏菜单收尾交接：面板缩到几乎与按钮重合时，真实按钮与面板做一段极短的交叉淡入淡出，
+    // 两条曲线之和恒为 1（面板淡出多少、按钮就显出来多少），不会两层同时可见叠出重影；
+    // 等 Popup 真正拆掉时按钮已经完全显示，不会出现「面板没了、按钮还没出来」的空帧。
+    val handoff = if (fromAnchor && !expanded) {
+        ((MorphHandoffReveal - morphProgress) / MorphHandoffReveal).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val anchorAlpha = if (!fromAnchor || !active) 1f else handoff
+    SideEffect { currentOnActiveChange(anchorAlpha) }
+    DisposableEffect(anchor) {
+        onDispose { currentOnActiveChange(1f) }
+    }
+    if (!active) return
 
     val density = LocalDensity.current
     var panelSize by remember { mutableStateOf(IntSize.Zero) }
@@ -177,7 +282,7 @@ internal fun WyuDropdownMenu(
     val glassStyle = rememberWyuGlassStyle()
     val dark = glassStyle.dark
     // 玻璃面板：模糊身后的页面内容，再压一层卡片同档的容器色。
-    val glassBackdrop = LocalWyuPageBackdrop.current
+    val glassBackdrop = backdrop ?: LocalWyuPageBackdrop.current
     val gaussianUnderlay = LocalWyuGaussianUnderlay.current
     val panelColor = when {
         // 没有可模糊的底时（不支持模糊的机器）退回不透明容器色，
@@ -200,7 +305,7 @@ internal fun WyuDropdownMenu(
     // 面板宽度按最宽的选项收窄：写死 164dp 时两个字的选项会在文字和勾之间
     // 留出一大片空白。
     val widths = remember { DropdownWidths() }
-    val itemChrome = DropdownItemChrome
+    val itemChrome = if (style == WyuMenuStyle.Glass) GlassItemChrome else DropdownItemChrome
     val panelWidth = if (widths.widest <= 0) {
         minWidth
     } else {
@@ -211,6 +316,8 @@ internal fun WyuDropdownMenu(
     }
     val scrimInteraction = remember { MutableInteractionSource() }
     val panelInteraction = remember { MutableInteractionSource() }
+    // 菜单面板的拖拽形变（coui 菜单同款）：按住拖动时面板橡皮筋跟手并沿拖拽方向拉伸。
+    val panelTouch = rememberWyuTouchMotion(expanded)
 
     // 面板宽度是由每一项量出来的，选项通过这个 local 上报自己的文字宽度。
     CompositionLocalProvider(LocalDropdownWidths provides widths) {
@@ -236,10 +343,12 @@ internal fun WyuDropdownMenu(
                     Box(modifier = Modifier.wrapContentSize(Alignment.TopStart, unbounded = true)) {
                         DropdownPanelContent(
                             width = panelWidth,
+                            items = items,
+                            style = style,
+                            interactive = false,
                             modifier = Modifier
                                 .drawWithContent { }
                                 .onSizeChanged { panelSize = it },
-                            content = content,
                         )
                     }
                 }
@@ -274,6 +383,19 @@ internal fun WyuDropdownMenu(
                         glassBackdrop?.let { ShiftedBackdrop(it, shift) }
                     }
                     val anchorInPopup = anchor.translate(shift)
+                    // 顶栏按钮外盒 48dp，真正的玻璃圆面是居中的 44dp 圆；
+                    // 形变起点用这个 44dp 矩形，缩回到位时才能和真按钮严丝合缝。
+                    val anchorInset = with(density) { TopBarAnchorInset.toPx() }
+                    val morphAnchor = if (fromAnchor) {
+                        Rect(
+                            anchorInPopup.left + anchorInset,
+                            anchorInPopup.top + anchorInset,
+                            anchorInPopup.right - anchorInset,
+                            anchorInPopup.bottom - anchorInset,
+                        )
+                    } else {
+                        anchorInPopup
+                    }
                     val window = Rect(
                         left = 0f,
                         top = 0f,
@@ -281,20 +403,50 @@ internal fun WyuDropdownMenu(
                         bottom = rootSize.height.toFloat(),
                     )
                     val margin = with(density) { 12.dp.toPx() }
-                    val placement = placeDropdownPopup(anchorInPopup, end, margin, window)
-                    // 进场从面板右上角的小胶囊长开；收回则一路缩回按钮本身。
-                    val frame = arcFrame(placement, anchorInPopup, end, expanded, size, position, density)
+                    val placed = when (placement) {
+                        WyuMenuPlacement.Dropdown ->
+                            placeDropdownPopup(anchorInPopup, end, margin, window)
+                        WyuMenuPlacement.BelowAnchor ->
+                            placeBelowAnchorPopup(anchorInPopup, end, margin, window)
+                    }
+                    // 面板矩形与圆角：下拉菜单从右上角小胶囊长开（收回一路缩回按钮）；
+                    // 顶栏菜单两个方向都在按钮矩形与面板矩形之间插值。
+                    val frame = if (fromAnchor) {
+                        morphFrame(placed, morphAnchor, end, bounds, centerProgress, density)
+                    } else {
+                        arcFrame(placed, anchorInPopup, end, expanded, size, position, density)
+                    }
 
                     val shape = RoundedCornerShape(with(density) { frame.cornerRadius.toDp() })
-                    // 与卡片同一份 tint 参数，但模糊固定在 40% 档：
-                    // 菜单盖在内容上，太透会看不清字，不随设置变化。
+                    // 与卡片同一份 tint 参数，但模糊固定在 PopupGlassBlurPercent：
+                    // 菜单盖在内容上要保证背后文字不透出来，不随设置变化。
                     val panelGlassStyle = wyuUpstreamGlassStyle(glassStyle.tuning, dark, PopupGlassBlurPercent)
-                    // 内容按 0.69 → 1 等比缩放，缩放中心就是面板中心，所以永远严丝合缝。
-                    val contentScale = ArcStartWidth + (1f - ArcStartWidth) * size.coerceAtLeast(0f)
-                    // 尺寸还没过 10% 时整块不可见：出现在眼前的是个清晰的小胶囊，
-                    // 而不是一枚几乎透明的碎点。
-                    val panelAlpha = if (expanded && size <= ArcVisibleFraction) 0f else fade
-                    val blurPx = with(density) { ArcExitBlurDp.dp.toPx() } * (1f - sharpness)
+                    // 内容按面板宽度比例等比缩放，缩放中心就是面板中心。
+                    val contentScale = if (fromAnchor) {
+                        if (end.width > 0f) (frame.width / end.width).coerceAtLeast(0f) else 1f
+                    } else {
+                        ArcStartWidth + (1f - ArcStartWidth) * size.coerceAtLeast(0f)
+                    }
+                    // 下拉菜单：尺寸还没过 10% 时整块不可见（出现在眼前的是清晰小胶囊而不是碎点）；
+                    // 顶栏菜单：面板全程不透明，是按钮自己长成菜单，只有内容交叉淡入淡出。
+                    val panelAlpha = if (fromAnchor) {
+                        1f - handoff
+                    } else if (expanded && size <= ArcVisibleFraction) {
+                        0f
+                    } else {
+                        fade
+                    }
+                    val blurPx = if (fromAnchor) {
+                        0f
+                    } else {
+                        with(density) { ArcExitBlurDp.dp.toPx() } * (1f - sharpness)
+                    }
+                    val contentAlpha = if (fromAnchor) contentMaterial.coerceIn(0f, 1f) else 1f
+                    val contentBlurPx = if (fromAnchor) {
+                        MorphBlurPx * (1f - contentMaterial)
+                    } else {
+                        0f
+                    }
 
                     Box(
                         modifier = modifier
@@ -306,7 +458,13 @@ internal fun WyuDropdownMenu(
                                 height = with(density) { frame.height.toDp() },
                             )
                             .graphicsLayer { alpha = panelAlpha }
-                            .shadow(elevation = 12.dp, shape = shape, clip = false)
+                            .wyuTouchDeform(panelTouch, expanded)
+                            .graphicsLayer {
+                                scaleX = panelTouch.scaleX
+                                scaleY = panelTouch.scaleY
+                                translationX = panelTouch.translationX
+                                translationY = panelTouch.translationY
+                            }
                             .clip(shape)
                             // 模糊层必须排在 clip 内侧：否则圆角之外的透明区域也被糊成
                             // 一圈矩形光晕，收起时看起来就是一块方形模糊突然消失。
@@ -329,6 +487,12 @@ internal fun WyuDropdownMenu(
                                         dark = dark,
                                         baseTint = wyuLiquidControlTint(),
                                         blurPercent = PopupGlassBlurPercent,
+                                        // 边缘高光/折射/反射与顶栏玻璃按钮同一套参数，
+                                        // 菜单缩回按钮时材质不会跳一下。
+                                        shapeEdgePx = TopBarGlassEdgePx,
+                                        shapeEdgePow = TopBarGlassEdgePow,
+                                        refractionThicknessPx = TopBarGlassRefractionPx,
+                                        reflectionThicknessPx = TopBarGlassReflectionPx,
                                     )
                                 } else if (popupGaussian != null) {
                                     Modifier.wyuWallpaperBlur(
@@ -372,21 +536,56 @@ internal fun WyuDropdownMenu(
                             modifier = Modifier.fillMaxSize(),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .requiredSize(
-                                        width = with(density) { end.width.toDp() },
-                                        height = with(density) { end.height.toDp() },
+                            if (contentAlpha > 0.001f) {
+                                Box(
+                                    modifier = Modifier
+                                        .requiredSize(
+                                            width = with(density) { end.width.toDp() },
+                                            height = with(density) { end.height.toDp() },
+                                        )
+                                        .graphicsLayer {
+                                            scaleX = contentScale
+                                            scaleY = contentScale
+                                            alpha = contentAlpha
+                                            if (MorphBlurSupported && contentBlurPx > 0.5f) {
+                                                renderEffect = backdropBlurEffect(contentBlurPx)
+                                            }
+                                        },
+                                ) {
+                                    DropdownPanelContent(
+                                        width = panelWidth,
+                                        items = items,
+                                        style = style,
                                     )
-                                    .graphicsLayer {
-                                        scaleX = contentScale
-                                        scaleY = contentScale
-                                    },
-                            ) {
-                                DropdownPanelContent(
-                                    width = panelWidth,
-                                    content = content,
-                                )
+                                }
+                            }
+                            // 顶栏菜单从按钮长开：把按钮内容按同一几何放大并快速散掉，
+                            // 缩回时反过来淡回来，收尾与真实按钮无缝交接。
+                            if (fromAnchor && anchorContent != null && iconMaterial < 0.999f) {
+                                val growth = if (morphAnchor.width > 0f) {
+                                    frame.width / morphAnchor.width
+                                } else {
+                                    1f
+                                }
+                                val iconBlurPx = MorphBlurPx * iconMaterial
+                                Box(
+                                    modifier = Modifier
+                                        .requiredSize(
+                                            width = with(density) { morphAnchor.width.toDp() },
+                                            height = with(density) { morphAnchor.height.toDp() },
+                                        )
+                                        .graphicsLayer {
+                                            scaleX = growth
+                                            scaleY = growth
+                                            alpha = (1f - iconMaterial).coerceIn(0f, 1f)
+                                            if (MorphBlurSupported && iconBlurPx > 0.5f) {
+                                                renderEffect = backdropBlurEffect(iconBlurPx)
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    anchorContent()
+                                }
                             }
                         }
                     }
@@ -520,19 +719,92 @@ private fun arcFrame(
     )
 }
 
+/** 顶栏菜单起始圆角：顶栏玻璃圆钮的半径（22dp），开场是一颗圆钮慢慢抽成菜单。 */
+private val TopBarAnchorCorner = 22.dp
+
+/** 顶栏圆钮外盒 48dp 与内部 44dp 玻璃圆面的单边差。 */
+private val TopBarAnchorInset = 2.dp
+
+/** 顶栏菜单收尾时提前放出真实按钮的阈值（形变剩余比例）。 */
+private const val MorphHandoffReveal = 0.02f
+
+/** miuix GlassTransformPopup 的内容淡入淡出时长与间隔。 */
+private const val MorphMaterialMillis = 80
+private const val MorphMaterialDelayMillis = 50
+
+/** 内容/按钮拷贝交叉淡入淡出时的模糊半径，像素（与 miuix `TRANSFORM_BLUR_PX` 一致）。 */
+private const val MorphBlurPx = 50f
+
+/** 顶栏菜单形变的弹簧：`springOf(damping = 0.8, response)`，与下拉菜单同一套阈值。 */
+private fun morphSpring(response: Float) = spring<Float>(
+    dampingRatio = 0.8f,
+    stiffness = arcStiffness(response),
+    visibilityThreshold = ArcVisibilityThreshold,
+)
+
+/**
+ * 顶栏菜单摆放：右缘贴住锚点右缘（夹在 12dp 安全边距内），面板顶边与锚点顶边对齐
+ * （与 miuix `placeGlassPopup` / 原来的 GlassTransformPopup 一致，面板从按钮原位长开）。
+ */
+private fun placeBelowAnchorPopup(
+    anchor: Rect,
+    size: Size,
+    margin: Float,
+    window: Rect,
+): DropdownPlacement {
+    val left = (anchor.right - size.width)
+        .coerceIn(margin, (window.right - size.width - margin).coerceAtLeast(margin))
+    val top = anchor.top
+        .coerceIn(margin, (window.bottom - size.height - margin).coerceAtLeast(margin))
+    return DropdownPlacement(Rect(left, top, left + size.width, top + size.height), alignTop = true)
+}
+
+/**
+ * 顶栏菜单的「按钮长成菜单」几何：尺寸在按钮矩形与面板矩形之间按 [sizeFraction] 插值，
+ * 中心按 [positionFraction] 单独插值（两条速度不同的弹簧才凑出弧线），圆角从按钮半径收到菜单圆角。
+ */
+private fun morphFrame(
+    placement: DropdownPlacement,
+    anchor: Rect,
+    end: Size,
+    sizeFraction: Float,
+    positionFraction: Float,
+    density: Density,
+): DropdownFrame {
+    val width = anchor.width + (end.width - anchor.width) * sizeFraction
+    val height = anchor.height + (end.height - anchor.height) * sizeFraction
+    val centerX = anchor.center.x + (placement.rect.center.x - anchor.center.x) * positionFraction
+    val centerY = anchor.center.y + (placement.rect.center.y - anchor.center.y) * positionFraction
+    val (startRadius, endRadius) = with(density) {
+        TopBarAnchorCorner.toPx() to ArcExpandedCorner.toPx()
+    }
+    return DropdownFrame(
+        left = centerX - width / 2f,
+        top = centerY - height / 2f,
+        width = width,
+        height = height,
+        cornerRadius = startRadius + (endRadius - startRadius) * sizeFraction,
+    )
+}
+
 /** 面板内容：宽度就是量出来的那一条，左右不再留多余的空白。 */
 @Composable
 private fun DropdownPanelContent(
     width: Dp,
+    items: List<WyuMenuItem>,
+    style: WyuMenuStyle = WyuMenuStyle.Dropdown,
+    interactive: Boolean = true,
     modifier: Modifier = Modifier,
-    content: @Composable ColumnScope.() -> Unit,
 ) {
-    Column(
-        modifier = modifier
-            .width(width)
-            .padding(vertical = 8.dp),
-        content = content,
-    )
+    // 上下 8dp 留白放在列表外层：列表自己的触点坐标系、行位置与高亮胶囊必须共用同一个原点。
+    Box(modifier = modifier.width(width).padding(vertical = 8.dp)) {
+        WyuMenuList(
+            items = items,
+            modifier = Modifier.fillMaxWidth(),
+            style = style,
+            interactive = interactive,
+        )
+    }
 }
 
 /**
@@ -552,6 +824,9 @@ private val LocalDropdownWidths = staticCompositionLocalOf<DropdownWidths?> { nu
 
 /** 一行的固定开销：左右各 7dp 外边距 + 13dp 内边距 + 勾选图标的 8dp + 24dp。 */
 private val DropdownItemChrome = 72.dp
+
+/** 顶栏玻璃菜单一行的固定开销：同上，但勾选图标是 16dp。 */
+private val GlassItemChrome = 64.dp
 
 /** 测量宽与渲染宽之间的安全余量。 */
 private val WidthMeasureSlack = 8.dp
@@ -595,84 +870,269 @@ internal fun WyuDropdownTrigger(
     }
 }
 
+/** 菜单行数据，下拉菜单与顶栏玻璃菜单共用同一套滑动选择与拖拽形变。 */
+internal data class WyuMenuItem(
+    val text: String,
+    val summary: String? = null,
+    val selected: Boolean = false,
+    val enabled: Boolean = true,
+    val dividerBefore: Boolean = false,
+    val onClick: () -> Unit,
+)
+
+/** [WyuMenuStyle.Dropdown] 为下拉菜单，[WyuMenuStyle.Glass] 为顶栏玻璃菜单。 */
+internal enum class WyuMenuStyle { Dropdown, Glass }
+
+/** 高亮条在选项之间滑动的弹簧：response 0.15、bounce 0（coui 菜单高亮同款）。 */
+private val MenuIndicatorSpring = spring<Float>(
+    dampingRatio = 1f,
+    stiffness = 1754.5962f,
+    visibilityThreshold = 0.001f,
+)
+
 /**
- * [WyuDropdownMenu] 里的一行选项，参数取自 `GlassPopupItem`：
- * 最小 44dp 高、按下时 15dp 圆角的高光（左右各缩进 7dp）、
- * 文字左右各 13dp（视觉上与 20dp 一致）、尾部 24dp 勾选图标。
- *
- * 选中时文字和勾选图标一起变主色；勾选图标在未选中时是透明的，
- * 但仍然占着 24dp 的位置，所以切换选中项时文字不会抖。
+ * 可滑动选择的菜单列表：
+ * - 按下某行出现高亮胶囊，手指拖到别的行时高亮用弹簧连续滑过去（不瞬跳、不闪断）；
+ * - 松手选择手指下的那一项（轻点仍由行自身点击处理），滑出菜单则不选；
+ * - 每行同时保留无障碍/键盘点击语义。
  */
 @Composable
-internal fun WyuDropdownItem(
-    text: String,
-    selected: Boolean,
-    onClick: () -> Unit,
+internal fun WyuMenuList(
+    items: List<WyuMenuItem>,
     modifier: Modifier = Modifier,
-    enabled: Boolean = true,
+    style: WyuMenuStyle = WyuMenuStyle.Dropdown,
+    interactive: Boolean = true,
 ) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
     val dark = LocalWyuDarkTheme.current
-    // 把这一行的正文宽度报给面板：菜单宽度按最宽的一行收窄。
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val itemCoordinates = remember { mutableMapOf<Int, LayoutCoordinates>() }
+    var containerCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var pressedIndex by remember { mutableIntStateOf(-1) }
+    var pressedRect by remember { mutableStateOf<Rect?>(null) }
+    val currentItems by rememberUpdatedState(items)
+
+    val indicatorTop = remember { Animatable(0f) }
+    val indicatorHeight = remember { Animatable(0f) }
+    var indicatorSnapped by remember { mutableStateOf(false) }
+    val indicatorAlpha by animateFloatAsState(
+        targetValue = if (pressedIndex >= 0) 1f else 0f,
+        animationSpec = tween(durationMillis = if (pressedIndex >= 0) 90 else 150),
+        label = "wyuMenuItemIndicatorAlpha",
+    )
+    val pressColor = if (dark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.10f)
+
+    fun rectOf(index: Int): Rect? {
+        val container = containerCoordinates?.takeIf { it.isAttached } ?: return null
+        val item = itemCoordinates[index]?.takeIf { it.isAttached } ?: return null
+        val topLeft = container.localPositionOf(item, Offset.Zero)
+        return Rect(topLeft, Size(item.size.width.toFloat(), item.size.height.toFloat()))
+    }
+
+    fun indexAt(position: Offset): Int? {
+        for (i in currentItems.indices) {
+            val rect = rectOf(i) ?: continue
+            if (rect.contains(position)) return i
+        }
+        return null
+    }
+
+    LaunchedEffect(pressedRect) {
+        val rect = pressedRect ?: return@LaunchedEffect
+        if (!indicatorSnapped) {
+            indicatorTop.snapTo(rect.top)
+            indicatorHeight.snapTo(rect.height)
+            indicatorSnapped = true
+        } else {
+            launch { indicatorTop.animateTo(rect.top, MenuIndicatorSpring) }
+            launch { indicatorHeight.animateTo(rect.height, MenuIndicatorSpring) }
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .onGloballyPositioned { containerCoordinates = it }
+            .then(
+                if (interactive && items.isNotEmpty()) {
+                    Modifier.pointerInput(interactive) {
+                        val slop = viewConfiguration.touchSlop
+                        awaitPointerEventScope {
+                            while (true) {
+                                val downEvent = awaitPointerEvent(PointerEventPass.Initial)
+                                if (downEvent.changes.count { it.pressed } != 1) continue
+                                val down = downEvent.changes.firstOrNull {
+                                    it.pressed && !it.previousPressed && !it.isConsumed
+                                } ?: continue
+                                val downIndex = indexAt(down.position)
+                                    ?.takeIf { currentItems[it].enabled } ?: continue
+                                pressedIndex = downIndex
+                                pressedRect = rectOf(downIndex)
+                                var current = downIndex
+                                var moved = false
+                                try {
+                                    dragLoop@ while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        if (event.changes.count { it.pressed } > 1) {
+                                            event.changes.forEach { if (it.id == down.id) it.consume() }
+                                            break@dragLoop
+                                        }
+                                        val change = event.changes.firstOrNull { it.id == down.id }
+                                            ?: break@dragLoop
+                                        if (!change.pressed) {
+                                            if (moved) {
+                                                change.consume()
+                                                if (current >= 0 && currentItems[current].enabled) {
+                                                    val action = currentItems[current]
+                                                    WyuHaptics.tap(view)
+                                                    action.onClick()
+                                                }
+                                            }
+                                            break@dragLoop
+                                        }
+                                        val position = change.position
+                                        val next = indexAt(position)
+                                            ?.takeIf { currentItems[it].enabled } ?: -1
+                                        if (!moved && ((position - down.position).getDistance() > slop ||
+                                                next != downIndex)
+                                        ) {
+                                            moved = true
+                                        }
+                                        if (next != current) {
+                                            if (next >= 0) {
+                                                view.performHapticFeedback(
+                                                    HapticFeedbackConstants.CLOCK_TICK,
+                                                )
+                                            }
+                                            current = next
+                                            pressedIndex = next
+                                            pressedRect = if (next >= 0) rectOf(next) else null
+                                        }
+                                        if (moved) change.consume()
+                                    }
+                                } finally {
+                                    pressedIndex = -1
+                                    pressedRect = null
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Modifier
+                },
+            ),
+    ) {
+        // 高亮胶囊垫在行下面，位置/高度随选中项弹簧滑动。
+        if (pressedIndex >= 0 || indicatorAlpha > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(0, indicatorTop.value.roundToInt()) }
+                    .padding(horizontal = 7.dp)
+                    .fillMaxWidth()
+                    .height(with(density) { indicatorHeight.value.toDp() })
+                    .graphicsLayer { alpha = indicatorAlpha }
+                    .clip(RoundedCornerShape(15.dp))
+                    .background(pressColor),
+            )
+        }
+        Column(modifier = Modifier.fillMaxWidth()) {
+            items.forEachIndexed { index, item ->
+                if (item.dividerBefore && style == WyuMenuStyle.Glass) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 7.75.dp)
+                            .height(0.5.dp)
+                            .background(MiuixTheme.colorScheme.onSurface.copy(alpha = 0.12f)),
+                    )
+                }
+                WyuMenuRow(
+                    item = item,
+                    style = style,
+                    modifier = Modifier.onGloballyPositioned { itemCoordinates[index] = it },
+                )
+            }
+        }
+    }
+}
+
+/** 菜单里的一行：视觉与 miuix 玻璃菜单项一致（7dp 按压缩进、15dp 圆角、20dp 文字起点）。 */
+@Composable
+private fun WyuMenuRow(
+    item: WyuMenuItem,
+    style: WyuMenuStyle,
+    modifier: Modifier = Modifier,
+) {
     val widths = LocalDropdownWidths.current
     val textMeasurer = rememberTextMeasurer()
     val textStyle = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.Medium)
     val density = LocalDensity.current
-    LaunchedEffect(widths, text, textStyle, density) {
+    LaunchedEffect(widths, item.text, textStyle, density) {
         if (widths == null) return@LaunchedEffect
         widths.record(
             textMeasurer.measure(
-                text = AnnotatedString(text),
+                text = AnnotatedString(item.text),
                 style = textStyle,
                 maxLines = 1,
                 softWrap = false,
             ).size.width,
         )
     }
-    // 参考实现：偏暗主题用 10% 白，否则 10% 黑。
-    val pressColor = if (dark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.10f)
-    val background = if (pressed && enabled) pressColor else Color.Transparent
     val contentColor = when {
-        !enabled -> MiuixTheme.colorScheme.onSurfaceVariantSummary
-        selected -> MiuixTheme.colorScheme.primary
+        !item.enabled -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+        item.selected -> MiuixTheme.colorScheme.primary
         else -> MiuixTheme.colorScheme.onSurface
     }
-    val tickColor = if (selected && enabled) contentColor else Color.Transparent
-    val hapticOnClick = hapticClick(enabled = enabled, action = onClick)
-
+    val tickColor = if (item.selected && item.enabled) contentColor else Color.Transparent
+    val hapticOnClick = hapticClick(enabled = item.enabled, action = item.onClick)
     Row(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 44.dp)
             .padding(horizontal = 7.dp)
             .clip(RoundedCornerShape(15.dp))
-            .background(background)
-            .selectable(
-                selected = selected,
-                enabled = enabled,
-                interactionSource = interactionSource,
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
                 indication = null,
+                enabled = item.enabled,
                 onClick = hapticOnClick,
             )
             .padding(horizontal = 13.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = text,
-            modifier = Modifier.weight(1f),
-            style = textStyle,
-            color = contentColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        if (item.summary != null) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.text,
+                    style = textStyle,
+                    color = contentColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = item.summary,
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        } else {
+            Text(
+                text = item.text,
+                modifier = Modifier.weight(1f),
+                style = textStyle,
+                color = contentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         Icon(
             imageVector = Icons.Filled.Check,
             contentDescription = null,
             tint = tickColor,
             modifier = Modifier
                 .padding(start = 8.dp)
-                .size(24.dp),
+                .size(if (style == WyuMenuStyle.Glass) 16.dp else 24.dp),
         )
     }
 }

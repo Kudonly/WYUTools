@@ -746,9 +746,8 @@ private fun RechargePeriodMenu(
             expanded = expanded,
             onDismissRequest = { onExpandedChange(false) },
             anchor = anchorRect,
-        ) {
-            periods.forEach { period ->
-                WyuDropdownItem(
+            items = periods.map { period ->
+                WyuMenuItem(
                     text = period.label,
                     selected = current == period,
                     onClick = {
@@ -756,8 +755,8 @@ private fun RechargePeriodMenu(
                         onSelect(period)
                     },
                 )
-            }
-        }
+            },
+        )
     }
 }
 

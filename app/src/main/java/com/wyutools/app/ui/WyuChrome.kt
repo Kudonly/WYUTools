@@ -895,6 +895,8 @@ private fun WyuTopBarMaterial(
     )
 }
 
+/** 大标题缩到折叠标题位置后，最后这段与原生折叠标题交叉淡入淡出。 */
+
 @Composable
 fun WyuActionBar(
     title: String,
@@ -932,6 +934,11 @@ fun WyuActionBar(
     val effectiveFraction: () -> Float = {
         (collapsedFraction() + boost()).coerceIn(0f, 1f)
     }
+    // 大标题收进顶栏的缩放形变：量出两处标题的真实位置，按滚动比例把大标题
+    // 从头到尾等比缩到折叠标题的大小并移到折叠标题的位置；折叠标题只作为
+    // 布局占位量尺寸，本身不再显示，避免出现「缩放一半再换成小标题」的割裂。
+    var collapsedTitleBounds by remember { mutableStateOf(Rect.Zero) }
+    var largeTitleBounds by remember { mutableStateOf(Rect.Zero) }
     Box(modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth()) {
             Spacer(Modifier.height(statusTop))
@@ -964,15 +971,12 @@ fun WyuActionBar(
                         fraction = altFraction,
                         style = collapsedStyle,
                         baseAlpha = {
-                            // Read at draw time: the host subcomposition can miss this
-                            // state change, but layer invalidation never does.
-                            if (largeTitle) {
-                                effectiveFraction()
-                            } else {
-                                1f
-                            }
+                            // 大标题模式下由放大标题缩放过来，原折叠标题只测量不显示。
+                            if (largeTitle) 0f else 1f
                         },
-                        onBounds = null,
+                        onBounds = {
+                            if (collapsedTitleBounds != it) collapsedTitleBounds = it
+                        },
                     )
                 }
                 Row(
@@ -988,20 +992,40 @@ fun WyuActionBar(
                         .height(WyuLargeTitleHeight)
                         .padding(start = WyuLargeTitlePadding, end = 24.dp),
                 ) {
-                    WyuSwitchingTitle(
-                        primary = title,
-                        secondary = altTitle,
-                        fraction = altFraction,
-                        style = largeStyle,
-                        baseAlpha = {
-                            1f - effectiveFraction()
+                    // 量尺寸的节点必须放在缩放层外面：若把 onGloballyPositioned 挂在
+                    // graphicsLayer 里面，量到的是已经被缩放过的窗口坐标，比例越算越偏，
+                    // 标题缩到一半就停住。外层 Box 保持自然尺寸，只让内层文字做形变。
+                    Box(
+                        modifier = Modifier.onGloballyPositioned {
+                            val bounds = it.boundsInWindow()
+                            if (largeTitleBounds != bounds) largeTitleBounds = bounds
                         },
-                        onBounds = null,
-                        modifier = Modifier.graphicsLayer {
-                            val f = effectiveFraction()
-                            translationY = -f * 10.dp.toPx()
-                        },
-                    )
+                    ) {
+                        WyuSwitchingTitle(
+                            primary = title,
+                            secondary = altTitle,
+                            fraction = altFraction,
+                            style = largeStyle,
+                            baseAlpha = { 1f },
+                            modifier = Modifier.graphicsLayer {
+                                val raw = effectiveFraction()
+                                // 非线性（ease-in）：开始几乎不缩，越往后缩得越快。
+                                val f = raw * raw
+                                val lb = largeTitleBounds
+                                val cb = collapsedTitleBounds
+                                if (lb.height > 1f && cb.height > 1f) {
+                                    val targetScale = (cb.height / lb.height).coerceIn(0.05f, 1f)
+                                    val s = 1f + (targetScale - 1f) * f
+                                    transformOrigin = TransformOrigin(0f, 0.5f)
+                                    scaleX = s
+                                    scaleY = s
+                                    translationX = (cb.left - lb.left) * f
+                                    translationY = ((cb.top + cb.height / 2f) -
+                                        (lb.top + lb.height / 2f)) * f
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -1252,6 +1276,7 @@ private fun WyuTopBarGlassButton(
     val interaction = remember { MutableInteractionSource() }
     val fingerDown by interaction.collectIsPressedAsState()
     val pressed = fingerDown
+    val motion = rememberWyuButtonMotion(enabled)
     val iconAlpha by animateFloatAsState(
         targetValue = when {
             !enabled -> if (dark) 0.4f else 0.3f
@@ -1263,6 +1288,13 @@ private fun WyuTopBarGlassButton(
     )
     Box(
         modifier = modifier
+            .wyuButtonMotion(motion, enabled)
+            .graphicsLayer {
+                scaleX = motion.scaleX
+                scaleY = motion.scaleY
+                translationX = motion.translationX
+                translationY = motion.translationY
+            }
             .size(48.dp)
             .then(
                 if (popupAnchor != null) {
@@ -1327,6 +1359,7 @@ fun WyuGlassPillButton(
     val view = LocalView.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
+    val motion = rememberWyuButtonMotion(enabled)
     val shape = remember { RoundedCornerShape(WyuGlassPillCorner) }
     // A disabled pill is not a dead control here: it is the "you are already
     // on this week" tag, so it dims only enough to read as inactive.
@@ -1341,6 +1374,13 @@ fun WyuGlassPillButton(
     )
     Box(
         modifier = modifier
+            .wyuButtonMotion(motion, enabled)
+            .graphicsLayer {
+                scaleX = motion.scaleX
+                scaleY = motion.scaleY
+                translationX = motion.translationX
+                translationY = motion.translationY
+            }
             .height(WyuGlassPillHeight)
             .then(if (width != null) Modifier.width(width) else Modifier)
             .clip(shape)
@@ -1432,6 +1472,7 @@ fun WyuFloatingTabs(
         )
     }
     var dragging by remember { mutableStateOf(false) }
+    val spotlight = remember { WyuPressSpotlight(scope) }
     var dragFraction by remember { mutableFloatStateOf(initialFraction) }
     var interacting by remember { mutableStateOf(false) }
     var interactionGen by remember { mutableIntStateOf(0) }
@@ -1523,10 +1564,16 @@ fun WyuFloatingTabs(
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val cellPx = size.width / options.size.toFloat()
+                    val pointerW = size.width.coerceAtLeast(1).toFloat()
+                    val pointerH = size.height.coerceAtLeast(1).toFloat()
                     val startSelected = currentSelected
                     val downIndex = (down.position.x / cellPx).toInt().coerceIn(0, lastIndex)
                     pressedIndex = downIndex
                     damped.press()
+                    spotlight.press(
+                        (down.position.x / pointerW).coerceIn(0f, 1f),
+                        (down.position.y / pointerH).coerceIn(0f, 1f),
+                    )
                     if (downIndex != startSelected) {
                         // Slide the thumb under the finger immediately on press.
                         interactionGen++
@@ -1546,6 +1593,10 @@ fun WyuFloatingTabs(
                             cancelled = true
                             break
                         }
+                        spotlight.move(
+                            (change.position.x / pointerW).coerceIn(0f, 1f),
+                            (change.position.y / pointerH).coerceIn(0f, 1f),
+                        )
                         if (change.changedToUpIgnoreConsumed()) {
                             change.consume()
                             break
@@ -1589,6 +1640,7 @@ fun WyuFloatingTabs(
                         }
                     }
                     pressedIndex = -1
+                    spotlight.release()
                     if (dragActive) {
                         val target = dragFraction.roundToInt().coerceIn(0, lastIndex)
                         dragging = false
@@ -1635,19 +1687,10 @@ fun WyuFloatingTabs(
                 .width(cellWidth)
                 .fillMaxHeight()
                 .graphicsLayer {
-                    val velocity = damped.velocity / 10f
-                    val sx = damped.scaleX /
-                        (1f - (velocity * 0.75f).coerceIn(-0.2f, 0.2f))
-                    val sy = damped.scaleY *
-                        (1f - (velocity * 0.25f).coerceIn(-0.2f, 0.2f))
-                    scaleX = sx
-                    scaleY = sy
-                    // 靠边时把缩放造成的额外留白挪到外侧：横向与纵向边距保持一致。
-                    val edgeShift = (size.height * (1f - sy) - size.width * (1f - sx)) * 0.5f
-                    val leftWeight = (1f - damped.value).coerceIn(0f, 1f)
-                    val rightWeight = (damped.value - (lastIndex - 1)).coerceIn(0f, 1f)
-                    translationX = damped.value * size.width +
-                        edgeShift * (leftWeight - rightWeight)
+                    val pose = wyuThumbPose(damped, lastIndex, size.width, size.height)
+                    scaleX = pose.scaleX
+                    scaleY = pose.scaleY
+                    translationX = pose.translationX
                 }
                 .then(
                     if (lightThumb) {
@@ -1670,6 +1713,20 @@ fun WyuFloatingTabs(
                     if (press > 0f) {
                         drawRect(Color.Black.copy(alpha = 0.10f * press))
                     }
+                    // 指尖光斑：容器坐标换算到滑块的局部坐标（滑块被 graphicsLayer 缩放和平移过）。
+                    val pose = wyuThumbPose(damped, lastIndex, size.width, size.height)
+                    val touchX = spotlight.x * size.width * options.size
+                    val touchY = spotlight.y * size.height
+                    val visualCenterX = pose.translationX + size.width * 0.5f
+                    val localCenter = Offset(
+                        size.width * 0.5f + (touchX - visualCenterX) / pose.scaleX,
+                        size.height * 0.5f + (touchY - size.height * 0.5f) / pose.scaleY,
+                    )
+                    drawWyuPressSpotlight(
+                        spotlight = spotlight,
+                        center = localCenter,
+                        peakAlpha = if (dark) 0.45f else 0.95f,
+                    )
                 }
                 .then(
                     if (lightThumb) {
@@ -1742,6 +1799,36 @@ fun WyuFloatingTabs(
             }
         }
     }
+}
+
+/** 滑块形变后的姿态（在滑块自身像素尺寸下计算）。 */
+private data class WyuThumbPose(
+    val scaleX: Float,
+    val scaleY: Float,
+    val translationX: Float,
+)
+
+/**
+ * 滑块姿态：按压的 scaleX/scaleY 来自 DampedDragAnimation（压扁），
+ * 移动时按速度沿运动方向拉伸、垂直方向挤压（面积近似守恒，左右方向对称），
+ * 靠边时把缩放多出的横向留白挪到外侧，让靠边间距与上下间距一致。
+ */
+private fun wyuThumbPose(
+    damped: WyuDampedDragAnimation,
+    lastIndex: Int,
+    width: Float,
+    height: Float,
+): WyuThumbPose {
+    // 沿用旧系数：velocity / 10 落在 ±0.2 量级；取绝对值后左右移动都拉伸。
+    val speed = (damped.velocity / 10f).coerceIn(-1f, 1f)
+    val stretch = (abs(speed) * 0.75f).coerceIn(0f, 0.22f)
+    val sx = damped.scaleX * (1f + stretch)
+    val sy = damped.scaleY / (1f + stretch * 0.7f)
+    val edgeShift = (height * (1f - sy) - width * (1f - sx)) * 0.5f
+    val leftWeight = (1f - damped.value).coerceIn(0f, 1f)
+    val rightWeight = (damped.value - (lastIndex - 1)).coerceIn(0f, 1f)
+    val tx = damped.value * width + edgeShift * (leftWeight - rightWeight)
+    return WyuThumbPose(sx, sy, tx)
 }
 
 /**

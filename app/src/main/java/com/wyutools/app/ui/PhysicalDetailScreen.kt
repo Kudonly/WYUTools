@@ -110,7 +110,10 @@ fun PhysicalDetailScreen(
                 bottom = padding.calculateBottomPadding() + 28.dp,
             ),
         ) {
-            item(key = "term") {
+            // 学年文字和总分卡放在同一个 item 里：若单独成项，这一行只有二十多 dp，
+            // 不到顶栏 64dp 的折叠行程就滚出屏幕，firstVisibleItemIndex 提前变成 1，
+            // 标题缩放比例会从半途直接跳到 1，产生突变。
+            item(key = "summary") {
                 Text(
                     text = test.termName,
                     style = MiuixTheme.textStyles.footnote1,
@@ -119,8 +122,6 @@ fun PhysicalDetailScreen(
                     // 列表 16dp 页边距 + 12dp，与顶栏大标题对齐。
                     modifier = Modifier.padding(start = 12.dp, bottom = 10.dp),
                 )
-            }
-            item(key = "summary") {
                 PhysicalSummaryCard(test)
                 Spacer(Modifier.height(10.dp))
             }

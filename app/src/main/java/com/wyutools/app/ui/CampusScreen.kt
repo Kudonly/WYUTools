@@ -69,7 +69,6 @@ import com.wyutools.app.campus.CampusViewModel
 import java.util.Locale
 import kotlin.math.pow
 import kotlinx.coroutines.delay
-import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.DropdownItem
 import top.yukonga.miuix.kmp.basic.Icon
@@ -613,8 +612,16 @@ private fun SelectRadio(selected: Boolean) {
 
 @Composable
 private fun RowIconButton(icon: ImageVector, description: String, onClick: () -> Unit) {
+    val motion = rememberWyuButtonMotion(true)
     Box(
         modifier = Modifier
+            .wyuButtonMotion(motion, true)
+            .graphicsLayer {
+                scaleX = motion.scaleX
+                scaleY = motion.scaleY
+                translationX = motion.translationX
+                translationY = motion.translationY
+            }
             .size(36.dp)
             .clip(CircleShape)
             .clickable(onClick = onClick),

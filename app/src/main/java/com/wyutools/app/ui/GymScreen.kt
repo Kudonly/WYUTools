@@ -668,6 +668,7 @@ private fun VenueFilterRow(
                         text = "全部",
                         onClick = { onSelect("") },
                         primary = selected.isEmpty(),
+                        consumeDrag = false,
                     )
                 }
             }
@@ -677,6 +678,7 @@ private fun VenueFilterRow(
                         text = option,
                         onClick = { onSelect(option) },
                         primary = selected == option,
+                        consumeDrag = false,
                     )
                 }
             }
@@ -777,6 +779,7 @@ private fun VenueCard(
             cornerRadius = 16.dp,
             insideMargin = PaddingValues(vertical = 10.dp),
             colors = ButtonDefaults.buttonColors(),
+            dragDeform = false,
         ) {
             Icon(
                 imageVector = Icons.Filled.Schedule,

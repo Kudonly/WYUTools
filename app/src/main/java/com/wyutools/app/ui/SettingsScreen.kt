@@ -979,9 +979,8 @@ private fun <T> SettingDropdown(
             expanded = expanded,
             onDismissRequest = { expanded = false },
             anchor = anchorRect,
-        ) {
-            options.forEach { option ->
-                WyuDropdownItem(
+            items = options.map { option ->
+                WyuMenuItem(
                     text = optionLabel(option),
                     selected = current == option,
                     enabled = optionEnabled(option),
@@ -990,8 +989,8 @@ private fun <T> SettingDropdown(
                         onSelect(option)
                     },
                 )
-            }
-        }
+            },
+        )
     }
 }
 

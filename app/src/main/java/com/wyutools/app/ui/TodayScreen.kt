@@ -501,21 +501,19 @@ private fun TodayTodoCard(
                 onValueChange = onDraftChange,
             )
             Spacer(Modifier.width(14.dp))
-            Box(
-                modifier = Modifier
-                    .size(46.dp)
-                    .clip(CircleShape)
-                    .background(primary.copy(alpha = if (canAdd) 1f else 0.35f))
-                    .clickable(enabled = canAdd) {
-                        WyuHaptics.tap(view)
-                        onAdd()
-                    },
-                contentAlignment = Alignment.Center,
+            Button(
+                onClick = onAdd,
+                modifier = Modifier.size(46.dp),
+                enabled = canAdd,
+                cornerRadius = 23.dp,
+                minWidth = 0.dp,
+                minHeight = 0.dp,
+                colors = ButtonDefaults.buttonColorsPrimary(),
+                insideMargin = PaddingValues(0.dp),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Add,
                     contentDescription = "添加待办",
-                    tint = onPrimary,
                     modifier = Modifier.size(24.dp),
                 )
             }

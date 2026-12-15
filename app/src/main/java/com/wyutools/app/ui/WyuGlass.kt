@@ -2,6 +2,8 @@ package com.wyutools.app.ui
 
 import android.os.Build
 import android.view.RoundedCorner
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.RowScope
@@ -21,12 +23,15 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Density
@@ -175,6 +180,37 @@ internal class WyuSquircleShape(private val cornerRadius: Dp) : Shape {
         return Outline.Generic(
             Path().apply { addSquircleRect(size.width, size.height, radius) },
         )
+    }
+}
+
+/**
+ * 按钮轮廓：普通圆角沿用小圆角 squircle；圆角已经到短边一半（胶囊、圆形钮）时
+ * 换成标准圆弧圆角。
+ *
+ * 连续圆角在大半径（= 短边一半）时四角曲线会在边中点挤出一道接缝，渲染出来就是
+ * 圆角过渡处的一圈毛边；玻璃着色器按解析圆角裁剪，标准圆弧也能和着色器完全对齐。
+ */
+internal class WyuButtonShape(private val cornerRadius: Dp) : Shape {
+    override fun createOutline(
+        size: Size,
+        layoutDirection: LayoutDirection,
+        density: Density,
+    ): Outline {
+        if (size.width <= 0f || size.height <= 0f) return Outline.Rectangle(Rect.Zero)
+        val radius = with(density) { cornerRadius.toPx() }
+        val maxRadius = minOf(size.width, size.height) * 0.5f
+        return if (radius >= maxRadius - 0.01f) {
+            Outline.Rounded(
+                RoundRect(
+                    rect = Rect(0f, 0f, size.width, size.height),
+                    cornerRadius = CornerRadius(maxRadius, maxRadius),
+                ),
+            )
+        } else {
+            Outline.Generic(
+                Path().apply { addSquircleRect(size.width, size.height, radius) },
+            )
+        }
     }
 }
 
@@ -473,26 +509,129 @@ fun Button(
     minHeight: Dp = ButtonDefaults.MinHeight,
     colors: ButtonColors = ButtonDefaults.buttonColors(),
     insideMargin: PaddingValues = ButtonDefaults.InsideMargin,
+    /** 关闭后按钮不接管拖拽、也不做位移/缩放形变（长条页内按钮需要让父列表继续滚动时用）。 */
+    dragDeform: Boolean = true,
+    /** 拖拽时是否消费移动事件。横向滚动行里的选项按钮设为 false，保留形变但让列表继续滑动。 */
+    consumeDrag: Boolean = true,
     content: @Composable RowScope.() -> Unit,
 ) {
-    val glass = LocalWyuGlassBackdrop.current
-    val useGlass = glass != null && colors.color.alpha > 0.01f
-    val shape = remember(cornerRadius) { WyuSquircleShape(cornerRadius) }
+    // 对话框里 LocalWyuGlassBackdrop 被置空（弹窗拿不到页面那层墙纸），
+    // 与 GlassTextField 一样回退到弹窗登记的页面层，按钮就能和页面上的按钮一样成为
+    // 玻璃按钮；按钮自身的取色（主色/危险色/取消色）继续作为着色器 tint 保留。
+    val pageGlass = LocalWyuGlassBackdrop.current
+    val glass = pageGlass ?: LocalWyuDialogInputBackdrop.current
+    // 弹窗里的按钮：模糊度固定跟弹窗玻璃背景一致（PopupGlassBlurPercent / 44f），不随设置变。
+    val inDialog = pageGlass == null && LocalWyuDialogInputBackdrop.current != null
+    val dialogBlurRadius = 44f
+    val glassStyle = rememberWyuGlassStyle()
+    val glassReady = LocalWyuGlassReady.current
+    val liquidGlass = glass != null && glassStyle.liquidGlass
+    val upstreamGlass = glass != null && glassStyle.softGlass && glassReady && !glassStyle.liquid
+    val shaderGlass = liquidGlass || upstreamGlass
+    val shape = remember(cornerRadius) { WyuButtonShape(cornerRadius) }
     // Every button in the app is one of these, so the tap tick lives here
     // instead of at each call site.
     val tap = hapticClick(enabled) { onClick() }
+    // COUI 式按钮动效：按压弹簧 + 拖拽形变（位移/缩放四路弹簧链）。
+    // 形变层放在玻璃层外，拖拽时整颗按钮（含玻璃）一起走；点击仍由 MiuixButton 处理。
+    val motion = rememberWyuButtonMotion(enabled && dragDeform)
+    val deform = if (dragDeform) {
+        Modifier
+            .wyuButtonMotion(motion, enabled, consumeDrag)
+            .graphicsLayer {
+                scaleX = motion.scaleX
+                scaleY = motion.scaleY
+                translationX = motion.translationX
+                translationY = motion.translationY
+            }
+    } else {
+        Modifier
+    }
+    // 按钮的玻璃底与顶栏圆钮、胶囊、分段控件走同一套材质（液态 / 上游柔光 / 纯模糊三选一）：
+    // 以前这里只有 textureBlur，着色器模式下就只是一块带模糊的纯色，完全不像玻璃。
+    // 按钮自身的取色不丢：有线色（主色、次要色、危险色、取消白）直接作为 shader 的 baseTint，
+    // 透明底的选项按钮（对话框里的长条选项）则取中性控件玻璃色，同样有反射/高光/边缘。
+    val buttonColor = if (enabled) colors.color else colors.disabledColor
+    val tinted = buttonColor.alpha > 0.01f
+    val tintAlpha = if (enabled) 1f else 0.55f
+    val liquidTint = if (tinted) {
+        buttonColor.copy(alpha = glassStyle.liquidTuning.cardTintAlphaLight * tintAlpha)
+    } else {
+        wyuLiquidControlTint()
+    }
+    val softTint = if (tinted) {
+        buttonColor.copy(alpha = glassStyle.tuning.cardTintAlphaLight * tintAlpha)
+    } else {
+        wyuSoftGlassSurfaceTint()
+    }
+    val controlWash = wyuGlassControlWash()
+    val rimColor = if (glassStyle.dark) {
+        Color.White.copy(alpha = 0.14f)
+    } else {
+        Color.Black.copy(alpha = 0.06f)
+    }
+    val glassModifier = when {
+        glass == null -> Modifier
+        liquidGlass -> Modifier.wyuLiquidGlass(
+            backdrop = glass,
+            shape = shape,
+            cornerRadius = cornerRadius,
+            tuning = glassStyle.liquidTuning,
+            dark = glassStyle.dark,
+            baseTint = liquidTint,
+            blurPercent = if (inDialog) PopupGlassBlurPercent else glassStyle.liquidBlur,
+            shapeEdgePx = TopBarGlassEdgePx,
+            shapeEdgePow = TopBarGlassEdgePow,
+            refractionThicknessPx = TopBarGlassRefractionPx,
+            reflectionThicknessPx = TopBarGlassReflectionPx,
+        )
+        upstreamGlass -> Modifier.wyuUpstreamCardGlass(
+            backdrop = glass,
+            cornerRadius = cornerRadius,
+            tuning = glassStyle.tuning,
+            dark = glassStyle.dark,
+            blurPercent = if (inDialog) PopupGlassBlurPercent else glassStyle.blur,
+            tint = softTint,
+        )
+        tinted -> Modifier.textureBlur(
+            backdrop = glass,
+            shape = shape,
+            blurRadius = if (inDialog) dialogBlurRadius else ButtonBlurRadius,
+        )
+        else -> Modifier
+            .textureBlur(
+                backdrop = glass,
+                shape = shape,
+                blurRadius = if (inDialog) dialogBlurRadius else ButtonBlurRadius,
+            )
+            .clip(shape)
+            .background(controlWash)
+    }
+    // 着色器路径自带 tint，Miuix 的实色底要变透明，否则会盖住玻璃；
+    // 纯模糊回退路径仍用原来的 frosted 半透明取色。
+    val surfaceColors = when {
+        glass == null -> colors
+        shaderGlass -> colors.copy(color = Color.Transparent, disabledColor = Color.Transparent)
+        tinted -> colors.frosted(ButtonGlassAlpha)
+        else -> colors
+    }
     MiuixButton(
         onClick = tap,
-        modifier = if (useGlass) {
-            modifier.textureBlur(backdrop = glass, shape = shape, blurRadius = ButtonBlurRadius)
-        } else {
-            modifier
-        },
+        modifier = modifier
+            .then(deform)
+            .then(glassModifier)
+            .then(
+                if (glass != null) {
+                    Modifier.border(0.5.dp, rimColor, shape)
+                } else {
+                    Modifier
+                },
+            ),
         enabled = enabled,
         cornerRadius = cornerRadius,
         minWidth = minWidth,
         minHeight = minHeight,
-        colors = if (useGlass) colors.frosted(ButtonGlassAlpha) else colors,
+        colors = surfaceColors,
         insideMargin = insideMargin,
         content = content,
     )
@@ -509,10 +648,18 @@ fun TextButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
 ) {
+    val motion = rememberWyuButtonMotion(enabled)
     MiuixTextButton(
         text = text,
         onClick = hapticClick(enabled, onClick),
-        modifier = modifier,
+        modifier = modifier
+            .wyuButtonMotion(motion, enabled)
+            .graphicsLayer {
+                scaleX = motion.scaleX
+                scaleY = motion.scaleY
+                translationX = motion.translationX
+                translationY = motion.translationY
+            },
         enabled = enabled,
     )
 }
@@ -525,9 +672,17 @@ fun IconButton(
     enabled: Boolean = true,
     content: @Composable () -> Unit,
 ) {
+    val motion = rememberWyuButtonMotion(enabled)
     MiuixIconButton(
         onClick = hapticClick(enabled, onClick),
-        modifier = modifier,
+        modifier = modifier
+            .wyuButtonMotion(motion, enabled)
+            .graphicsLayer {
+                scaleX = motion.scaleX
+                scaleY = motion.scaleY
+                translationX = motion.translationX
+                translationY = motion.translationY
+            },
         enabled = enabled,
         content = content,
     )
@@ -556,7 +711,7 @@ private fun Color.glassTint(alpha: Float): Color =
 private const val InputBlurRadius = 46f
 
 /** 弹窗、弹出菜单的模糊度固定档： overlays 不跟随设置里的模糊档位。 */
-internal const val PopupGlassBlurPercent = 40
+internal const val PopupGlassBlurPercent = 22
 
 /**
  * Glass input field: blurs whatever surface sits behind it (the page backdrop

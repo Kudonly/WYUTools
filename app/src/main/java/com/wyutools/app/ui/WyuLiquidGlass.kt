@@ -10,6 +10,10 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.shape.CornerBasedShape
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.Dp
@@ -40,6 +44,7 @@ import top.yukonga.miuix.kmp.blur.colorControls
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.blur.runtimeShaderEffect
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.time.TimeSource
 
 internal fun BackdropEffectScope.lens(
@@ -141,6 +146,84 @@ private fun BackdropEffectScope.roundedRectCornerRadii(): FloatArray? {
         topRight.fastCoerceAtMost(maxRadius),
         bottomRight.fastCoerceAtMost(maxRadius),
         bottomLeft.fastCoerceAtMost(maxRadius),
+    )
+}
+
+/**
+ * 按压指尖光斑：按下时在指尖位置亮起，移动时直接跟手，抬手后原地扩散并淡出。
+ * 位置归一化到绘制区域（0..1），由渲染方换算成自己的局部坐标。
+ */
+@Stable
+internal class WyuPressSpotlight(
+    private val animationScope: CoroutineScope,
+) {
+    private val progressAnimation = Animatable(0f, 0.001f)
+    private val puffAnimation = Animatable(0f, 0.001f)
+    private var job: Job? = null
+    private var spotX by mutableFloatStateOf(0.5f)
+    private var spotY by mutableFloatStateOf(0.5f)
+
+    val progress: Float get() = progressAnimation.value
+    val puff: Float get() = puffAnimation.value
+    val x: Float get() = spotX
+    val y: Float get() = spotY
+
+    fun press(x: Float, y: Float) {
+        job?.cancel()
+        spotX = x
+        spotY = y
+        job = animationScope.launch {
+            puffAnimation.snapTo(0f)
+            progressAnimation.animateTo(
+                1f,
+                spring(dampingRatio = 0.9f, stiffness = 900f, visibilityThreshold = 0.001f),
+            )
+        }
+    }
+
+    fun move(x: Float, y: Float) {
+        spotX = x
+        spotY = y
+    }
+
+    fun release() {
+        job?.cancel()
+        job = animationScope.launch {
+            launch {
+                puffAnimation.animateTo(
+                    1f,
+                    spring(dampingRatio = 0.8f, stiffness = 170f, visibilityThreshold = 0.001f),
+                )
+            }
+            progressAnimation.animateTo(
+                0f,
+                spring(dampingRatio = 1f, stiffness = 150f, visibilityThreshold = 0.001f),
+            )
+        }
+    }
+}
+
+/** 在 [center]（局部像素坐标）画指尖光斑；调用方负责裁剪到控件轮廓。 */
+internal fun DrawScope.drawWyuPressSpotlight(
+    spotlight: WyuPressSpotlight,
+    center: Offset,
+    peakAlpha: Float,
+) {
+    val progress = spotlight.progress
+    if (progress <= 0.001f) return
+    val radius = min(size.width, size.height) * 1.25f * (1f + 0.55f * spotlight.puff)
+    val alpha = peakAlpha * progress
+    drawRect(
+        brush = Brush.radialGradient(
+            colorStops = arrayOf(
+                0f to Color.White.copy(alpha = alpha),
+                0.38f to Color.White.copy(alpha = alpha * 0.72f),
+                0.72f to Color.White.copy(alpha = alpha * 0.2f),
+                1f to Color.White.copy(alpha = 0f),
+            ),
+            center = center,
+            radius = radius,
+        ),
     )
 }
 

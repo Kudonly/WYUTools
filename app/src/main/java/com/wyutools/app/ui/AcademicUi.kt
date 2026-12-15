@@ -240,6 +240,7 @@ internal fun TermChips(
                 text = label,
                 onClick = { onSelect(code) },
                 primary = code == selected,
+                consumeDrag = false,
             )
         }
     }

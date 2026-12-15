@@ -170,7 +170,7 @@ fun WyuOverlayDialog(
                 cornerRadius = DialogCardCorner,
                 tuning = glassStyle.tuning,
                 dark = dark,
-                // 模糊固定在 40% 档：弹窗要保证背后文字不透出来，不随设置变化。
+                // 模糊固定在 PopupGlassBlurPercent 档：弹窗要保证背后文字不透出来，不随设置变化。
                 blurPercent = PopupGlassBlurPercent,
                 tint = wyuSoftGlassSurfaceTint(),
             )
@@ -456,6 +456,7 @@ fun ActionChip(
     enabled: Boolean = true,
     primary: Boolean = false,
     icon: ImageVector? = null,
+    consumeDrag: Boolean = true,
 ) {
     Button(
         onClick = onClick,
@@ -469,6 +470,7 @@ fun ActionChip(
         } else {
             ButtonDefaults.buttonColors()
         },
+        consumeDrag = consumeDrag,
     ) {
         if (icon != null) {
             Icon(
