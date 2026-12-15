@@ -1,6 +1,8 @@
 package com.wyutools.app.ui
 
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -13,25 +15,38 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.layout.SubcomposeLayout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 import com.wyutools.app.auth.AuthViewModel
 import com.wyutools.app.exam.ExamData
 import com.wyutools.app.exam.ExamEntry
@@ -110,13 +125,43 @@ private fun ExamContent(
     onRefresh: () -> Unit,
     onBack: () -> Unit,
 ) {
-    val listState = rememberLazyListState()
-    val fraction = rememberWyuCollapseFraction(listState)
+    val pagerState = rememberPagerState(pageCount = { 2 })
+    val scope = rememberCoroutineScope()
+    val upcomingListState = rememberLazyListState()
+    val pastListState = rememberLazyListState()
+    val upcomingFraction = rememberWyuCollapseFraction(upcomingListState)
+    val pastFraction = rememberWyuCollapseFraction(pastListState)
+    val fraction = rememberWyuPagerCollapseFraction(
+        pagerState = pagerState,
+        firstFraction = upcomingFraction,
+        secondFraction = pastFraction,
+    )
     val today = remember { LocalDate.now() }
-    // 数据本来就是按日期排好序的，groupBy 保持插入顺序，所以 null 日期（没有
-    // 具体考试日、只有周次的安排）自然落在最后。
-    val groups = remember(data) { data.entries.groupBy { it.date } }
+    val hasExams = data.entries.isNotEmpty()
+    val upcoming = remember(data, today) { data.entries.filterTab(0, today) }
+    val past = remember(data, today) { data.entries.filterTab(1, today) }
     val next = remember(data, today) { data.nextFrom(today) }
+    // 头部（概览卡 + 胶囊）跟着当前页签的列表一起滚走：两页按分页位置混合，
+    // 左右滑页时不会一边滚着一边把头部钉死。
+    val headerScroll = remember(pagerState, upcomingListState, pastListState) {
+        derivedStateOf {
+            val position = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+                .coerceIn(0f, 1f)
+            val first = listHeaderOffset(upcomingListState)
+            val second = listHeaderOffset(pastListState)
+            first + (second - first) * position
+        }
+    }
+    val onSelect: (Int) -> Unit = { index ->
+        if (index != pagerState.currentPage) {
+            scope.launch {
+                pagerState.animateScrollToPage(
+                    page = index,
+                    animationSpec = tween(380, easing = WyuTabEasing),
+                )
+            }
+        }
+    }
 
     WyuPageScaffold(
         progress = { fraction.value },
@@ -143,56 +188,203 @@ private fun ExamContent(
             )
         },
     ) { padding ->
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = padding.calculateTopPadding() + 8.dp,
-                bottom = padding.calculateBottomPadding() + 28.dp,
-            ),
-        ) {
-            item(key = "overview") {
-                ExamOverview(data = data, next = next, today = today)
-                Spacer(Modifier.height(20.dp))
-            }
-
-            if (data.entries.isEmpty()) {
-                item(key = "empty") {
-                    ExamEmptyCard(onRefresh = onRefresh)
+        val contentTop = padding.calculateTopPadding() + 8.dp
+        val bottomInset = padding.calculateBottomPadding() + 28.dp
+        val density = LocalDensity.current
+        // 概览 + 胶囊是两页共用的头部，浮在分页器上方；下面每页列表的首项
+        // 留出同等高度的空白，滚走时头部与列表同速上移。
+        SubcomposeLayout(
+            modifier = Modifier
+                .fillMaxSize()
+                .clipToBounds(),
+        ) { constraints ->
+            val headerPlaceables = subcompose("exam-header") {
+                ExamHeader(
+                    data = data,
+                    next = next,
+                    today = today,
+                    showTabs = hasExams,
+                    pagerState = pagerState,
+                    contentTop = contentTop,
+                    onSelect = onSelect,
+                )
+            }.map { it.measure(constraints.copy(minHeight = 0)) }
+            val headerHeight = headerPlaceables.maxOfOrNull { it.height } ?: 0
+            val topSpacePx = headerHeight + with(density) { 16.dp.roundToPx() }
+            val contentPlaceables = subcompose("exam-pager") {
+                if (!hasExams) {
+                    ExamTabList(
+                        entries = emptyList(),
+                        today = today,
+                        fetchedAt = data.fetchedAt,
+                        listState = upcomingListState,
+                        topSpacePx = topSpacePx,
+                        bottomInset = bottomInset,
+                        emptySlot = { ExamEmptyCard(onRefresh = onRefresh) },
+                    )
+                } else {
+                    HorizontalPager(
+                        state = pagerState,
+                        modifier = Modifier.fillMaxSize(),
+                    ) { page ->
+                        ExamTabList(
+                            entries = if (page == 0) upcoming else past,
+                            today = today,
+                            fetchedAt = data.fetchedAt,
+                            listState = if (page == 0) upcomingListState else pastListState,
+                            topSpacePx = topSpacePx,
+                            bottomInset = bottomInset,
+                            emptySlot = {
+                                ExamTabEmpty(if (page == 0) "暂无未考考试" else "暂无已考考试")
+                            },
+                        )
+                    }
                 }
+            }.map { it.measure(constraints) }
+            val scroll = headerScroll.value.roundToInt()
+            layout(constraints.maxWidth, constraints.maxHeight) {
+                contentPlaceables.forEach { it.placeRelative(0, 0) }
+                headerPlaceables.forEach { it.placeRelative(0, -scroll) }
             }
+        }
+    }
+}
 
-            groups.forEach { (date, entries) ->
-                item(key = "day-${date ?: "unknown"}") {
-                    DayHeader(date = date, today = today, count = entries.size)
-                }
-                itemsIndexed(
-                    items = entries,
-                    // 同一门课可能有多条安排，key 里带上序号，避免懒加载列表
-                    // 因为重复 key 抛异常。
-                    key = { index, entry -> "$index-${entry.key}" },
-                ) { _, entry ->
-                    ExamCard(entry = entry, today = today)
-                    Spacer(Modifier.height(10.dp))
-                }
-                item(key = "day-gap-${date ?: "unknown"}") { Spacer(Modifier.height(8.dp)) }
+/** 滚过首项留白后头部已经离开视口，用一个足够大的值把它推到裁切区外。 */
+private const val HiddenHeaderOffset = 100_000f
+
+/** 头部随列表滚走的像素：列表首项是等高的留白，滚出首项就视为完全滚走。 */
+private fun listHeaderOffset(state: LazyListState): Float =
+    if (state.firstVisibleItemIndex > 0) {
+        HiddenHeaderOffset
+    } else {
+        state.firstVisibleItemScrollOffset.toFloat()
+    }
+
+@Composable
+private fun ExamHeader(
+    data: ExamData,
+    next: ExamEntry?,
+    today: LocalDate,
+    showTabs: Boolean,
+    pagerState: PagerState,
+    contentTop: Dp,
+    onSelect: (Int) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = contentTop, start = 16.dp, end = 16.dp),
+    ) {
+        ExamOverview(data = data, next = next, today = today)
+        if (showTabs) {
+            Spacer(Modifier.height(16.dp))
+            // 滑块跟分页器的连续位置走，和成绩 / 体育馆同一套联动。
+            val selectionFraction = remember(pagerState) {
+                { pagerState.currentPage + pagerState.currentPageOffsetFraction }
             }
-
-            item(key = "footer") {
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = buildString {
-                        if (data.fetchedAt > 0) append(updatedStampLabel(data.fetchedAt))
-                        append("数据来自教务系统，考试安排以教务系统为准。")
-                    },
-                    style = MiuixTheme.textStyles.footnote2,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    modifier = Modifier.padding(start = 12.dp),
+            CompositionLocalProvider(
+                LocalWyuPageBackdrop provides LocalWyuGlassBackdrop.current,
+            ) {
+                WyuFloatingTabs(
+                    options = ExamTabTitles,
+                    selectedIndex = pagerState.currentPage,
+                    onSelect = onSelect,
+                    selectionFraction = selectionFraction,
+                    lightThumb = true,
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun ExamTabList(
+    entries: List<ExamEntry>,
+    today: LocalDate,
+    fetchedAt: Long,
+    listState: LazyListState,
+    topSpacePx: Int,
+    bottomInset: Dp,
+    emptySlot: @Composable () -> Unit,
+) {
+    // 数据本来就是按日期排好序的，groupBy 保持插入顺序，所以 null 日期（没有
+    // 具体考试日、只有周次的安排）自然落在未考的最后。
+    val groups = remember(entries) { entries.groupBy { it.date } }
+    val topSpace = with(LocalDensity.current) { topSpacePx.toDp() }
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomInset),
+    ) {
+        item(key = "header-space") { Spacer(Modifier.height(topSpace)) }
+
+        if (entries.isEmpty()) {
+            item(key = "empty") { emptySlot() }
+        }
+
+        groups.forEach { (date, dayEntries) ->
+            item(key = "day-${date ?: "unknown"}") {
+                DayHeader(date = date, today = today, count = dayEntries.size)
+            }
+            itemsIndexed(
+                items = dayEntries,
+                // 同一门课可能有多条安排，key 里带上序号，避免懒加载列表
+                // 因为重复 key 抛异常。
+                key = { index, entry -> "$index-${entry.key}" },
+            ) { _, entry ->
+                ExamCard(entry = entry, today = today)
+                Spacer(Modifier.height(10.dp))
+            }
+            item(key = "day-gap-${date ?: "unknown"}") { Spacer(Modifier.height(8.dp)) }
+        }
+
+        item(key = "footer") {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = buildString {
+                    if (fetchedAt > 0) append(updatedStampLabel(fetchedAt))
+                    append("数据来自教务系统，考试安排以教务系统为准。")
+                },
+                style = MiuixTheme.textStyles.footnote2,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                modifier = Modifier.padding(start = 12.dp),
+            )
+        }
+    }
+}
+
+private val ExamTabTitles = listOf("未考", "已考")
+
+/** tab 0 = 未考（今天及以后，含日期待定）；tab 1 = 已考（早于今天，最近的排前面）。 */
+private fun List<ExamEntry>.filterTab(tab: Int, today: LocalDate): List<ExamEntry> =
+    if (tab == 0) {
+        filter { entry ->
+            val date = entry.date
+            date == null || !date.isBefore(today)
+        }
+    } else {
+        filter { entry ->
+            val date = entry.date
+            date != null && date.isBefore(today)
+        }.reversed()
+    }
+
+@Composable
+private fun ExamTabEmpty(text: String) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = WyuCardCornerRadius,
+        samplePageContent = false,
+        insideMargin = PaddingValues(24.dp),
+    ) {
+        Text(
+            text = text,
+            style = MiuixTheme.textStyles.body2,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 

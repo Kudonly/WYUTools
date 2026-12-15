@@ -152,8 +152,16 @@ internal class WyuDampedDragAnimation(
     private val valueRange: ClosedRange<Float>,
     private val visibilityThreshold: Float,
     private val pressedScale: Float,
+    private val pressedScaleX: Float = pressedScale,
+    private val pressedScaleY: Float = pressedScale,
+    private val valueDampingRatio: Float = 1f,
+    private val valueStiffness: Float = 1000f,
 ) {
-    private val valueAnimationSpec = spring(1f, 1000f, visibilityThreshold)
+    private val valueAnimationSpec = spring(
+        dampingRatio = valueDampingRatio,
+        stiffness = valueStiffness,
+        visibilityThreshold = visibilityThreshold,
+    )
     private val velocityAnimationSpec = spring(0.5f, 300f, visibilityThreshold * 10f)
     private val pressProgressAnimationSpec = spring(1f, 1000f, 0.001f)
     private val scaleXAnimationSpec = spring(0.6f, 250f, 0.001f)
@@ -182,8 +190,8 @@ internal class WyuDampedDragAnimation(
         velocityTracker.resetTracking()
         pressJob = animationScope.launch {
             launch { pressProgressAnimation.animateTo(1f, pressProgressAnimationSpec) }
-            launch { scaleXAnimation.animateTo(pressedScale, scaleXAnimationSpec) }
-            launch { scaleYAnimation.animateTo(pressedScale, scaleYAnimationSpec) }
+            launch { scaleXAnimation.animateTo(pressedScaleX, scaleXAnimationSpec) }
+            launch { scaleYAnimation.animateTo(pressedScaleY, scaleYAnimationSpec) }
         }
     }
 

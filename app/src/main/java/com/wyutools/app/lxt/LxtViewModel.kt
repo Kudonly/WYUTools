@@ -8,7 +8,9 @@ import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.wyutools.app.security.PasswordVault
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -102,6 +104,10 @@ class LxtViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("lxt", Context.MODE_PRIVATE)
     private val savedPassword = PasswordVault.load(app, KEY_PASSWORD)
     private var lastBalanceAt = 0L
+    private var bindJob: Job? = null
+    /** Loaded items per level of the current bind path, so backing up a level
+     *  shows the parent list immediately instead of refetching it. */
+    private val bindCache = mutableMapOf<Int, List<AreaNode>>()
 
     private val _ui = MutableStateFlow(
         LxtUiState(
@@ -330,6 +336,9 @@ class LxtViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun startBind(forValve: Boolean = false) {
+        bindJob?.cancel()
+        bindJob = null
+        bindCache.clear()
         _ui.update {
             it.copy(
                 bindForValve = forValve,
@@ -340,13 +349,48 @@ class LxtViewModel(app: Application) : AndroidViewModel(app) {
                 bindMachineChecked = false,
                 bindError = null,
                 bindItems = emptyList(),
+                bindLoading = false,
             )
         }
         loadBindLevel(0)
     }
 
+    /**
+     * Called when a level route composes. Entering the next level right after a
+     * tap finds the load already in flight and does nothing; returning to a
+     * level whose list is still cached does nothing either, so pop transitions
+     * never flash a spinner over a list the user just left.
+     */
+    fun ensureBindLevel(level: Int, forValve: Boolean) {
+        val state = _ui.value
+        if (state.bindForValve != forValve) {
+            startBind(forValve)
+            return
+        }
+        if (state.bindLevel == level && state.bindPath.size == level) {
+            if (!state.bindLoading && state.bindItems.isEmpty() && state.bindError == null) {
+                if (bindCache[level] != null) {
+                    _ui.update { it.copy(bindItems = bindCache.getValue(level)) }
+                } else {
+                    loadBindLevel(level)
+                }
+            }
+            return
+        }
+        if (level == 0) {
+            startBind(forValve)
+        } else if (state.bindPath.size >= level) {
+            goBindLevel(level)
+        } else {
+            // The path does not reach this level: the flow was restarted while
+            // covered. Start over from the root instead of showing stale data.
+            startBind(forValve)
+        }
+    }
+
     private fun loadBindLevel(level: Int) {
         val token = _ui.value.token ?: return
+        bindJob?.cancel()
         _ui.update {
             it.copy(
                 bindLevel = level,
@@ -358,15 +402,16 @@ class LxtViewModel(app: Application) : AndroidViewModel(app) {
                 bindMachineChecked = false,
             )
         }
-        viewModelScope.launch {
+        bindJob = viewModelScope.launch {
             try {
                 val forValve = _ui.value.bindForValve
+                val path = _ui.value.bindPath
                 val items = withContext(Dispatchers.IO) {
                     when (level) {
                         0 -> LxtApi.lowerAreas(token, LxtApi.SCHOOL_ID)
-                        1 -> LxtApi.lowerAreas(token, _ui.value.bindPath.getOrNull(0)?.id ?: "")
-                        2 -> LxtApi.lowerAreas(token, _ui.value.bindPath.getOrNull(1)?.id ?: "")
-                        else -> LxtApi.rooms(token, _ui.value.bindPath.getOrNull(2)?.id ?: "")
+                        1 -> LxtApi.lowerAreas(token, path.getOrNull(0)?.id ?: "")
+                        2 -> LxtApi.lowerAreas(token, path.getOrNull(1)?.id ?: "")
+                        else -> LxtApi.rooms(token, path.getOrNull(2)?.id ?: "")
                     }
                 }
                 val visible = if (level == 0) {
@@ -375,22 +420,30 @@ class LxtViewModel(app: Application) : AndroidViewModel(app) {
                     items
                 }
                 val sorted = if (level == 0) visible else visible.sortedWith(NaturalAreaOrder)
+                if (_ui.value.bindLevel != level) return@launch
+                bindCache[level] = sorted
                 _ui.update { it.copy(bindItems = sorted, bindLoading = false) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                if (_ui.value.bindLevel != level) return@launch
                 _ui.update { it.copy(bindLoading = false, bindError = friendly(e)) }
                 if (e is ApiException && e.code == -44) sessionExpired()
             }
         }
     }
 
-    fun chooseBindItem(node: AreaNode) {
+    /** Returns true when the tap was accepted (not swallowed by a load). */
+    fun chooseBindItem(node: AreaNode): Boolean {
         val state = _ui.value
-        if (state.bindLoading) return
+        if (state.bindLoading) return false
         if (state.bindLevel < 3) {
             val newPath = state.bindPath.take(state.bindLevel) + node
+            // Levels below the chosen node now belong to a different branch.
+            bindCache.keys.removeAll { it > state.bindLevel }
             _ui.update { it.copy(bindPath = newPath) }
             loadBindLevel(state.bindLevel + 1)
-            return
+            return true
         }
         _ui.update {
             it.copy(
@@ -400,7 +453,7 @@ class LxtViewModel(app: Application) : AndroidViewModel(app) {
                 bindError = null,
             )
         }
-        val token = state.token ?: return
+        val token = state.token ?: return true
         viewModelScope.launch {
             try {
                 val typeId = if (state.bindForValve) 1 else 18
@@ -428,12 +481,35 @@ class LxtViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+        return true
     }
 
     fun goBindLevel(level: Int) {
         val state = _ui.value
-        if (state.bindLoading) return
-        _ui.update { it.copy(bindPath = it.bindPath.take(level)) }
+        bindJob?.cancel()
+        bindJob = null
+        val path = state.bindPath.take(level)
+        val cached = if (level == state.bindLevel) {
+            state.bindItems.takeIf { it.isNotEmpty() }
+        } else {
+            bindCache[level]
+        }
+        if (cached != null) {
+            _ui.update {
+                it.copy(
+                    bindLevel = level,
+                    bindPath = path,
+                    bindLoading = false,
+                    bindError = null,
+                    bindItems = cached,
+                    bindRoom = null,
+                    bindMachine = null,
+                    bindMachineChecked = false,
+                )
+            }
+            return
+        }
+        _ui.update { it.copy(bindPath = path) }
         loadBindLevel(level)
     }
 

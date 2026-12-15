@@ -62,6 +62,7 @@ import top.yukonga.miuix.kmp.basic.ProgressIndicatorDefaults
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 private fun formatCents(cents: Long): String =
@@ -726,11 +727,17 @@ private fun ValveCard(
 }
 
 /** 「使用中」玻璃胶囊：盖在「开热水」标题旁边，只显示状态与已用时长；
- *  刷新走顶栏刷新按钮。 */
+ *  已用时长本地每秒刷新，阀状态仍由进入/恢复页面和顶栏刷新校准。 */
 @Composable
 private fun ValveUsingCapsule(using: ValveUsing) {
-    val minutes = ((System.currentTimeMillis() - using.openTime) / 60000L)
-        .coerceAtLeast(0)
+    var now by remember(using.openTime) { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(using.openTime) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(1_000L)
+        }
+    }
+    val minutes = ((now - using.openTime) / 60000L).coerceAtLeast(0)
     Card(
         cornerRadius = 12.dp,
         insideMargin = PaddingValues(horizontal = 10.dp, vertical = 5.dp),

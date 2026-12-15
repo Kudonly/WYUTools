@@ -1408,7 +1408,7 @@ fun WyuFloatingTabs(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
     selectionFraction: (() -> Float)? = null,
-    /** 选中块用不透明白色（iOS 分段控件观感），而不是默认的深色块。 */
+    /** 选中块用浅灰半透明填充（iOS 分段控件观感），而不是默认的深色块。 */
     lightThumb: Boolean = false,
 ) {
     if (options.isEmpty()) return
@@ -1424,7 +1424,11 @@ fun WyuFloatingTabs(
             initialValue = initialFraction,
             valueRange = 0f..lastIndex.toFloat(),
             visibilityThreshold = 0.001f,
-            pressedScale = 0.96f,
+            pressedScale = 0.93f,
+            pressedScaleX = 0.94f,
+            pressedScaleY = 0.84f,
+            valueDampingRatio = 1.3f,
+            valueStiffness = 700f,
         )
     }
     var dragging by remember { mutableStateOf(false) }
@@ -1462,6 +1466,8 @@ fun WyuFloatingTabs(
         // 与卡片同源取色：深色下原来的 #2C2C2C 比卡片亮，看着发白。
         glass -> wyuGlassControlWash()
         dark -> Color(0xFF2C2C2C)
+        // 浅色白滑块需要一点灰底才看得出来；没有玻璃采样时退回同源轨道色。
+        lightThumb -> wyuGlassControlWash()
         else -> Color.White
     }
     val controlGlass = rememberWyuControlGlass(
@@ -1474,7 +1480,7 @@ fun WyuFloatingTabs(
     )
     val indicatorColor = when {
         lightThumb && dark -> Color.White.copy(alpha = 0.22f)
-        lightThumb -> Color.White
+        lightThumb -> Color.White.copy(alpha = 0.90f)
         dark -> Color.White.copy(alpha = 0.16f)
         else -> Color.Black.copy(alpha = 0.10f)
     }
@@ -1630,11 +1636,18 @@ fun WyuFloatingTabs(
                 .fillMaxHeight()
                 .graphicsLayer {
                     val velocity = damped.velocity / 10f
-                    translationX = damped.value * size.width
-                    scaleX = damped.scaleX /
+                    val sx = damped.scaleX /
                         (1f - (velocity * 0.75f).coerceIn(-0.2f, 0.2f))
-                    scaleY = damped.scaleY *
+                    val sy = damped.scaleY *
                         (1f - (velocity * 0.25f).coerceIn(-0.2f, 0.2f))
+                    scaleX = sx
+                    scaleY = sy
+                    // 靠边时把缩放造成的额外留白挪到外侧：横向与纵向边距保持一致。
+                    val edgeShift = (size.height * (1f - sy) - size.width * (1f - sx)) * 0.5f
+                    val leftWeight = (1f - damped.value).coerceIn(0f, 1f)
+                    val rightWeight = (damped.value - (lastIndex - 1)).coerceIn(0f, 1f)
+                    translationX = damped.value * size.width +
+                        edgeShift * (leftWeight - rightWeight)
                 }
                 .then(
                     if (lightThumb) {
@@ -1652,6 +1665,12 @@ fun WyuFloatingTabs(
                 )
                 .clip(shape)
                 .background(indicatorColor)
+                .drawBehind {
+                    val press = damped.pressProgress
+                    if (press > 0f) {
+                        drawRect(Color.Black.copy(alpha = 0.10f * press))
+                    }
+                }
                 .then(
                     if (lightThumb) {
                         Modifier.border(

@@ -92,6 +92,7 @@ import com.wyutools.app.ui.ROUTE_PHYSICAL
 import com.wyutools.app.ui.ROUTE_PHYSICAL_DETAIL
 import com.wyutools.app.ui.PhysicalDetailScreen
 import com.wyutools.app.ui.ROUTE_TODAY
+import com.wyutools.app.lxt.LxtViewModel
 import com.wyutools.app.ui.LxtBindScreen
 import com.wyutools.app.ui.LxtScreen
 import com.wyutools.app.ui.ScheduleScreen
@@ -1309,32 +1310,141 @@ fun WyuApp(
             }
             composable("lxt/bind") {
                 val lxtVm = remember { app.lxtViewModel }
-                WyuRoutePage(
+                LxtBindDestination(
                     route = "lxt/bind",
                     currentRoute = currentRoute,
                     stackRoutes = stackRoutes,
                     reveal = pageRevealSharp,
-                ) {
-                    LxtBindScreen(
-                        vm = lxtVm,
-                        onBack = goBack,
-                    )
-                }
+                    vm = lxtVm,
+                    level = 0,
+                    forValve = false,
+                    onBack = goBack,
+                    onNext = { openSubpage("lxt/bind/$it") },
+                    onDone = { nav.popBackStack("lxt", inclusive = false) },
+                )
+            }
+            composable("lxt/bind/1") {
+                val lxtVm = remember { app.lxtViewModel }
+                LxtBindDestination(
+                    route = "lxt/bind/1",
+                    currentRoute = currentRoute,
+                    stackRoutes = stackRoutes,
+                    reveal = pageRevealSharp,
+                    vm = lxtVm,
+                    level = 1,
+                    forValve = false,
+                    onBack = {
+                        lxtVm.goBindLevel(0)
+                        goBack()
+                    },
+                    onNext = { openSubpage("lxt/bind/$it") },
+                    onDone = { nav.popBackStack("lxt", inclusive = false) },
+                )
+            }
+            composable("lxt/bind/2") {
+                val lxtVm = remember { app.lxtViewModel }
+                LxtBindDestination(
+                    route = "lxt/bind/2",
+                    currentRoute = currentRoute,
+                    stackRoutes = stackRoutes,
+                    reveal = pageRevealSharp,
+                    vm = lxtVm,
+                    level = 2,
+                    forValve = false,
+                    onBack = {
+                        lxtVm.goBindLevel(1)
+                        goBack()
+                    },
+                    onNext = { openSubpage("lxt/bind/$it") },
+                    onDone = { nav.popBackStack("lxt", inclusive = false) },
+                )
+            }
+            composable("lxt/bind/3") {
+                val lxtVm = remember { app.lxtViewModel }
+                LxtBindDestination(
+                    route = "lxt/bind/3",
+                    currentRoute = currentRoute,
+                    stackRoutes = stackRoutes,
+                    reveal = pageRevealSharp,
+                    vm = lxtVm,
+                    level = 3,
+                    forValve = false,
+                    onBack = {
+                        lxtVm.goBindLevel(2)
+                        goBack()
+                    },
+                    onNext = { openSubpage("lxt/bind/$it") },
+                    onDone = { nav.popBackStack("lxt", inclusive = false) },
+                )
             }
             composable("lxt/valve") {
                 val lxtVm = remember { app.lxtViewModel }
-                WyuRoutePage(
+                LxtBindDestination(
                     route = "lxt/valve",
                     currentRoute = currentRoute,
                     stackRoutes = stackRoutes,
                     reveal = pageRevealSharp,
-                ) {
-                    LxtBindScreen(
-                        vm = lxtVm,
-                        onBack = goBack,
-                        forValve = true,
-                    )
-                }
+                    vm = lxtVm,
+                    level = 0,
+                    forValve = true,
+                    onBack = goBack,
+                    onNext = { openSubpage("lxt/valve/$it") },
+                    onDone = { nav.popBackStack("lxt", inclusive = false) },
+                )
+            }
+            composable("lxt/valve/1") {
+                val lxtVm = remember { app.lxtViewModel }
+                LxtBindDestination(
+                    route = "lxt/valve/1",
+                    currentRoute = currentRoute,
+                    stackRoutes = stackRoutes,
+                    reveal = pageRevealSharp,
+                    vm = lxtVm,
+                    level = 1,
+                    forValve = true,
+                    onBack = {
+                        lxtVm.goBindLevel(0)
+                        goBack()
+                    },
+                    onNext = { openSubpage("lxt/valve/$it") },
+                    onDone = { nav.popBackStack("lxt", inclusive = false) },
+                )
+            }
+            composable("lxt/valve/2") {
+                val lxtVm = remember { app.lxtViewModel }
+                LxtBindDestination(
+                    route = "lxt/valve/2",
+                    currentRoute = currentRoute,
+                    stackRoutes = stackRoutes,
+                    reveal = pageRevealSharp,
+                    vm = lxtVm,
+                    level = 2,
+                    forValve = true,
+                    onBack = {
+                        lxtVm.goBindLevel(1)
+                        goBack()
+                    },
+                    onNext = { openSubpage("lxt/valve/$it") },
+                    onDone = { nav.popBackStack("lxt", inclusive = false) },
+                )
+            }
+            composable("lxt/valve/3") {
+                val lxtVm = remember { app.lxtViewModel }
+                LxtBindDestination(
+                    route = "lxt/valve/3",
+                    currentRoute = currentRoute,
+                    stackRoutes = stackRoutes,
+                    reveal = pageRevealSharp,
+                    vm = lxtVm,
+                    level = 3,
+                    forValve = true,
+                    onBack = {
+                        lxtVm.goBindLevel(2)
+                        goBack()
+                    },
+                    onNext = { openSubpage("lxt/valve/$it") },
+                    onDone = { nav.popBackStack("lxt", inclusive = false) },
+                )
             }
             composable("elec") {
                 val elecVm = remember { app.elecViewModel }
@@ -1633,6 +1743,40 @@ fun WyuApp(
                 )
             }
         }
+    }
+}
+
+/**
+ * 绑定宿舍 / 热水设备的一级路由壳。每一级选择是独立 destination，选中后
+ * 由 NavHost 的 push 转场推入下一级，返回时再逐级退回。
+ */
+@Composable
+private fun LxtBindDestination(
+    route: String,
+    currentRoute: String?,
+    stackRoutes: List<String>,
+    reveal: Boolean,
+    vm: LxtViewModel,
+    level: Int,
+    forValve: Boolean,
+    onBack: () -> Unit,
+    onNext: (Int) -> Unit,
+    onDone: () -> Unit,
+) {
+    WyuRoutePage(
+        route = route,
+        currentRoute = currentRoute,
+        stackRoutes = stackRoutes,
+        reveal = reveal,
+    ) {
+        LxtBindScreen(
+            vm = vm,
+            onBack = onBack,
+            forValve = forValve,
+            level = level,
+            onNext = onNext,
+            onDone = onDone,
+        )
     }
 }
 

@@ -354,8 +354,8 @@ private val WyuStaticGlassShader: String by lazy {
 // than HyperLight's stock numbers, so the refraction reads as a rim rather than
 // a bevel on 30 dp pills as well as on tall cards.
 private const val RawShapeEdgePx = 106f
-private const val RawShapeEdgePow = 4.25f
-private const val RawRefractionThickness = 124f
+private const val RawShapeEdgePow = 4.55f
+private const val RawRefractionThickness = 96f
 private const val RawReflectionThickness = 800f
 private const val RawReflectionLighten = 0.3f
 private const val RawBgSaturation = 1.1f

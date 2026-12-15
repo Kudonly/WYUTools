@@ -168,6 +168,7 @@ private fun EvalTabsOverlay(
             selectedIndex = pagerState.currentPage,
             onSelect = onSelect,
             selectionFraction = selectionFraction,
+            lightThumb = true,
             modifier = Modifier.graphicsLayer {
                 val collapsed = (collapsedFraction.value + boost()).coerceIn(0f, 1f)
                 translationY = WyuLargeTitleHeight.toPx() * (1f - collapsed)

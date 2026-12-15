@@ -472,6 +472,7 @@ private fun GymTabsOverlay(
             selectedIndex = pagerState.currentPage,
             onSelect = onSelect,
             selectionFraction = selectionFraction,
+            lightThumb = true,
             modifier = Modifier
                 .graphicsLayer {
                     val collapsed = (collapsedFraction.value + boost()).coerceIn(0f, 1f)
